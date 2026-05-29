@@ -2,7 +2,7 @@
 """
 ROS Bag文件数据处理与可视化系统 - 主程序
 功能：提供图形用户界面，整合所有功能模块
-版本：3.4.0 - 管道范围 + 数据显示模式
+版本：3.5.0 - 管道范围位置曲线同步 + 实时预览
 """
 
 import sys
@@ -227,9 +227,11 @@ class MainWindow(QMainWindow):
         pipe_l.addRow(self.lbl_pipe_status)
         self.dspin_pipe_alpha = QDoubleSpinBox(); self.dspin_pipe_alpha.setRange(0.05, 1.0)
         self.dspin_pipe_alpha.setValue(0.3); self.dspin_pipe_alpha.setSingleStep(0.05)
+        self.dspin_pipe_alpha.valueChanged.connect(self._on_pipe_param_changed)
         pipe_l.addRow("管道透明度:", self.dspin_pipe_alpha)
         self.spin_pipe_lw = QDoubleSpinBox(); self.spin_pipe_lw.setRange(0.5, 5.0)
         self.spin_pipe_lw.setValue(1.0); self.spin_pipe_lw.setSingleStep(0.5)
+        self.spin_pipe_lw.valueChanged.connect(self._on_pipe_param_changed)
         pipe_l.addRow("管道线宽:", self.spin_pipe_lw)
         self.chk_pipe_show = QCheckBox("3D轨迹中显示管道范围")
         self.chk_pipe_show.setChecked(True)
@@ -668,6 +670,13 @@ class MainWindow(QMainWindow):
             combo.blockSignals(False)
         self._on_pipe_topic_changed()
 
+    def _on_pipe_param_changed(self):
+        """管道参数变更时实时刷新已显示的图表"""
+        if self._pipe_upper_data is None and self._pipe_lower_data is None:
+            return
+        if self.plot_canvas is not None and self.tab_widget.currentIndex() == 1:
+            self.plot_position()
+
     def select_map_topic(self, topic_name):
         if not self.parser:
             return
@@ -903,8 +912,66 @@ class MainWindow(QMainWindow):
                     lines = [l for l in ax.get_lines() if l.get_linestyle() == '-']
                     for l in lines:
                         l.set_visible(False)
+            self._draw_pipe_on_position(fig)
             self._show_fig(fig, "位置曲线")
         except Exception as e: QMessageBox.critical(self, "错误", str(e), QMessageBox.Ok)
+
+    def _draw_pipe_on_position(self, fig):
+        """在位置曲线图中叠加管道范围
+        
+        在X/Y/Z三个子图上分别绘制管道上界和下界之间的填充区域，
+        使用与3D管道相同的颜色、透明度和线宽参数。
+        """
+        if self._pipe_upper_data is None and self._pipe_lower_data is None:
+            return
+        
+        alpha = self.dspin_pipe_alpha.value()
+        lw = self.spin_pipe_lw.value()
+        axes = fig.get_axes()
+        if len(axes) < 3:
+            return
+        
+        upper = self._pipe_upper_data
+        lower = self._pipe_lower_data
+        
+        if upper is not None and lower is not None:
+            n = min(len(upper.x), len(lower.x))
+            if n < 2:
+                return
+            ut = upper.timestamp[:n] - upper.timestamp[0]
+            lt = lower.timestamp[:n] - lower.timestamp[0]
+            
+            for ax_idx, (u_attr, l_attr) in enumerate([
+                (upper.x, lower.x), (upper.y, lower.y), (upper.z, lower.z)
+            ]):
+                u_data = u_attr[:n]
+                l_data = l_attr[:n]
+                ax = axes[ax_idx]
+                
+                ax.fill_between(ut, l_data, u_data, alpha=alpha * 0.3,
+                               color='cyan', label='管道范围' if ax_idx == 0 else '',
+                               zorder=5)
+                ax.plot(ut, u_data, color='teal', ls='-.', lw=lw, alpha=alpha,
+                       label='管道上界' if ax_idx == 0 else '', zorder=10)
+                ax.plot(lt, l_data, color='purple', ls='-.', lw=lw, alpha=alpha,
+                       label='管道下界' if ax_idx == 0 else '', zorder=10)
+                ax.legend(loc='upper right', fontsize=8)
+        
+        elif upper is not None and len(upper.x) > 1:
+            ut = upper.timestamp - upper.timestamp[0]
+            for ax_idx, u_data in enumerate([upper.x, upper.y, upper.z]):
+                ax = axes[ax_idx]
+                ax.plot(ut, u_data, color='teal', ls='-.', lw=lw, alpha=alpha,
+                       label='管道上界' if ax_idx == 0 else '', zorder=10)
+                ax.legend(loc='upper right', fontsize=8)
+        
+        elif lower is not None and len(lower.x) > 1:
+            lt = lower.timestamp - lower.timestamp[0]
+            for ax_idx, l_data in enumerate([lower.x, lower.y, lower.z]):
+                ax = axes[ax_idx]
+                ax.plot(lt, l_data, color='purple', ls='-.', lw=lw, alpha=alpha,
+                       label='管道下界' if ax_idx == 0 else '', zorder=10)
+                ax.legend(loc='upper right', fontsize=8)
 
     def plot_orientation(self):
         if not self.current_pose_data: self._no_data(); return
@@ -1391,7 +1458,7 @@ class MainWindow(QMainWindow):
     def show_about(self):
         QMessageBox.about(self, "关于",
             "<h2>ROS Bag数据分析与可视化系统</h2>"
-            "<p>版本: 3.4.0</p>"
+            "<p>版本: 3.5.0</p>"
             "<ul>"
             "<li>位姿数据可视化（位置/姿态/2D/3D轨迹）</li>"
             "<li>八叉树地图生成与可视化</li>"
@@ -1408,7 +1475,7 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
     app.setApplicationName("ROS Bag Analyzer")
-    app.setApplicationVersion("3.4.0")
+    app.setApplicationVersion("3.5.0")
     window = MainWindow()
     window.show()
     sys.exit(app.exec_())

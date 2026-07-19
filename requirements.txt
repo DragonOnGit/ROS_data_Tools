@@ -1,12 +1,12 @@
 # ROS Bag文件数据处理项目 - 依赖库
-# 安装前请确保已安装Python 3.7+
+# 安装前请确保已安装Python 3.8+
 
 # ====== 推荐方案：使用传统rosbag（需要完整ROS环境）======
 # 这是ROS官方提供的标准接口，兼容性和稳定性最佳！
 # 安装方法：
 #   1. 确保已配置ROS环境（如Ubuntu + ROS Noetic）
 #   2. source /opt/ros/noetic/setup.bash
-#   3. pip install rosbag rospy
+#   3. rosbag和rospy由ROS发行版提供，无需通过PyPI安装
 
 # ====== 基础依赖 (无需ROS) ======
 numpy>=1.21.0
@@ -19,7 +19,7 @@ pyyaml>=6.0
 # ====== 备用方案：使用rosbags（纯Python实现）======
 # 如果没有ROS环境，可以使用这个纯Python库作为备选方案
 # 注意：可能存在某些兼容性问题，建议优先使用传统rosbag
-# rosbags>=3.0.0
+rosbags>=0.10.0
 
 # ====== ROS环境配置指南 ======
 #

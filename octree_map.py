@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Dict
 from collections import defaultdict
 import time
+import os
+import tempfile
 
 
 @dataclass
@@ -124,6 +126,21 @@ class OctreeMap:
         self._build_time: float = 0.0
         self._total_nodes: int = 0
         self._total_leaves: int = 0
+        self._memmap_path: Optional[str] = None
+
+    def _release_memmap(self) -> None:
+        if isinstance(self.filtered_points, np.memmap):
+            self.filtered_points._mmap.close()
+        self.filtered_points = None
+        if self._memmap_path:
+            try:
+                os.unlink(self._memmap_path)
+            except OSError:
+                pass
+            self._memmap_path = None
+
+    def __del__(self):
+        self._release_memmap()
     
     @property
     def build_time(self) -> float:
@@ -150,6 +167,7 @@ class OctreeMap:
             ValueError: 点云数据为空或格式不正确
         """
         start_time = time.time()
+        self._release_memmap()
         
         if points is None or len(points) == 0:
             raise ValueError("点云数据为空")
@@ -204,6 +222,61 @@ class OctreeMap:
         print(f"   总节点数: {self._total_nodes}")
         print(f"   叶节点数: {self._total_leaves}")
         print(f"   耗时: {self._build_time:.3f}s")
+
+    def build_from_chunks(self, chunk_factory) -> None:
+        """Build from a repeatable chunk factory without aggregating XYZ in RAM.
+
+        Filtered XYZ values are staged in a temporary float32 memmap. The existing
+        octree algorithm then keeps only point indices and node statistics in RAM.
+        """
+        start_time = time.time()
+        self._release_memmap()
+        handle = tempfile.NamedTemporaryFile(prefix="ros-octree-", suffix=".bin", delete=False)
+        self._memmap_path = handle.name
+        total_count = 0
+        filtered_count = 0
+        bbox_min = np.full(3, np.inf)
+        bbox_max = np.full(3, -np.inf)
+        try:
+            for chunk in chunk_factory():
+                points = np.asarray(chunk)
+                if points.ndim != 2 or points.shape[1] < 3:
+                    raise ValueError(f"点云数据格式错误，实际{points.shape}")
+                total_count += len(points)
+                xyz = points[:, :3]
+                mask = np.isfinite(xyz).all(axis=1)
+                mask &= (xyz[:, 2] >= self.config.height_min)
+                mask &= (xyz[:, 2] <= self.config.height_max)
+                filtered = np.asarray(xyz[mask], dtype=np.float32)
+                if len(filtered):
+                    filtered.tofile(handle)
+                    bbox_min = np.minimum(bbox_min, filtered.min(axis=0))
+                    bbox_max = np.maximum(bbox_max, filtered.max(axis=0))
+                    filtered_count += len(filtered)
+            handle.close()
+            if filtered_count == 0:
+                raise ValueError("点云数据为空或高度过滤后无剩余点")
+            self.filtered_points = np.memmap(
+                self._memmap_path, dtype=np.float32, mode="r", shape=(filtered_count, 3))
+            self.points = None
+            self.filtered_indices = None
+            center = (bbox_min + bbox_max) / 2.0
+            size = max(float((bbox_max - bbox_min).max()) * 1.01, self.config.voxel_size)
+            self.root = OctreeNode(
+                center=center, size=size, depth=0, point_count=filtered_count,
+                point_indices=np.arange(filtered_count), is_leaf=True, centroid=center.copy())
+            self._total_nodes = 1
+            self._total_leaves = 0
+            self._subdivide(self.root)
+            self._leaf_voxels = []
+            self._collect_leaves(self.root)
+            self._build_time = time.time() - start_time
+            print(f"[OK] 分块八叉树构建完成: 原始={total_count}, 过滤后={filtered_count}, "
+                  f"叶节点={self._total_leaves}, 耗时={self._build_time:.3f}s")
+        except Exception:
+            handle.close()
+            self._release_memmap()
+            raise
     
     def _subdivide(self, node: OctreeNode) -> None:
         """递归细分八叉树节点

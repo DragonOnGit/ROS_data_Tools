@@ -1,990 +1,212 @@
-# ROS Bag文件数据处理与可视化系统
+# ROS Data Tools 4.0
 
-## 📋 项目简介
+ROS Data Tools 是一个面向 ROS1 `.bag` 文件的数据解析、坐标转换、轨迹分析和点云建图桌面工具。v4.0 将 rosbag 消息改为按话题流式写入 CSV，解析器不再把整个 bag 保存在内存中，并新增基于 TF 的三维点云坐标转换。
 
-本项目是一个功能完整的ROS (Robot Operating System) `.bag` 文件数据分析与可视化工具，基于Python开发，提供图形用户界面(GUI)和命令行两种使用方式。
+## 主要功能
 
-### 主要功能特性
+- 单次遍历 ROS1 bag，支持官方 `rosbag` 后端和纯 Python `rosbags` 后端。
+- 所有话题按类型写入独立 CSV，使用 bag 指纹复用有效缓存。
+- 位姿、速度、IMU、Path、PointCloud2 和 TF 使用规范化列；未知消息保存扁平化 JSON。
+- 读取 `header.frame_id`、`/tf` 和 `/tf_static`，建立可校验的坐标关系图。
+- 支持为指定点云话题设置 XYZ 平移与 Roll/Pitch/Yaw 旋转，并选择覆盖 TF 或在 TF 后追加修正。
+- 转换后的点云保存为独立 CSV，原始数据始终保留。
+- 位姿曲线、2D/3D 轨迹、七种滤波、八叉树、全局/局部占据栅格及轨迹叠加。
+- 大点云建图使用 CSV 分块读取；八叉树使用磁盘 memmap，占据栅格使用两遍累计。
 
-✅ **数据提取模块**
+## 环境要求
 
-- 完整解析`.bag`文件，自动识别所有ROS话题
-- 提取话题基本信息（名称、类型、消息数量、时间戳范围）
-- 支持多种消息类型的数据提取：
-  - `nav_msgs/Odometry` - 里程计位姿数据
-  - `geometry_msgs/PoseStamped` - 位姿消息
-  - `geometry_msgs/PoseWithCovarianceStamped` - 带协方差的位姿
-  - `nav_msgs/Path` - 路径消息（提取最新位置点）
-  - `geometry_msgs/Twist` - 线速度/角速度数据
-  - `geometry_msgs/TwistStamped` - 带时间戳的速度数据
-  - `geometry_msgs/Vector3Stamped` - 三维向量数据
-  - `sensor_msgs/Imu` - IMU数据
-  - `sensor_msgs/PointCloud2` - 点云数据（支持八叉树建图）
-- 不支持的话题类型点击时弹窗提示
-- 数据导出为CSV格式
+- Python 3.8 或更高版本。
+- Windows、Ubuntu、macOS；官方 `rosbag` 后端通常在配置完整 ROS1 环境的 Ubuntu/WSL 中使用。
+- 建议为 CSV 缓存预留大于原始 bag 体积 2 到 5 倍的磁盘空间。PointCloud2 展开为逐点 CSV 后可能明显大于 bag。
 
-✅ **数据可视化模块**
-
-- 位置数据(x, y, z)随时间变化的曲线图
-- 姿态数据(roll, pitch, yaw)随时间变化的曲线图
-- 2D/3D运动轨迹可视化（3D支持交互旋转/缩放/平移）
-- 多话题数据对比显示
-- 综合仪表板视图
-- 图表内嵌预览与导航工具栏
-- 图表包含完整的标题、标签、图例和网格线
-- 中文字体自动适配（Windows/Linux/macOS）
-
-✅ **八叉树地图模块**（v2.2.0新增）
-
-- 基于点云数据构建八叉树空间索引
-- 自动检测sensor_msgs/PointCloud2话题，优先使用点云数据建图
-- 支持从位姿话题（Odometry/PoseStamped等）构建点云（备选方案）
-- 可配置的体素大小、递归深度、密度阈值等参数
-- 高度阈值分层显示（支持剥离顶部冗余结构）
-- 多种颜色映射方案：按高度/密度/深度/自定义
-- 透明度调节、边界线显示控制、渲染质量配置
-- 3D体素可视化（交互式旋转/缩放/平移）
-- 2D俯视投影图
-- 统计分析图表（深度分布、点数分布、高度分布）
-- 体素数据导出（NPZ格式）
-- 点查询和射线投射功能
-- 综合仪表板视图
-- 图表内嵌预览与导航工具栏
-- 图表包含完整的标题、标签、图例和网格线
-- 中文字体自动适配（Windows/Linux/macOS）
-
-✅ **数据修改与滤波模块**
-
-- 7种专业滤波算法：
-  - 滑动平均滤波 (Moving Average)
-  - 加权滑动平均滤波 (Weighted Moving Average)
-  - 指数加权移动平均 (Exponential MA / EMA)
-  - 中值滤波 (Median Filter)
-  - 卡尔曼滤波 (Kalman Filter)
-  - 巴特沃斯低通滤波 (Butterworth Low-pass)
-  - Savitzky-Golay滤波
-- 可调整的滤波参数（窗口大小、系数、截止频率等）
-- 滤波前后数据对比与统计报告
-- 异常值检测与剔除功能
-- 数据点手动修改接口
-
-✅ **友好的用户界面**
-
-- 基于PyQt5的现代GUI界面
-- 左侧纵向选项卡布局（加载数据 / 数据处理）
-- 动态话题按钮列表（根据bag文件自动生成）
-- 不支持的话题类型灰色显示并弹窗提示
-- 绘图功能、滤波设置、数据导出分区管理
-- 实时INFO日志窗口捕获所有控制台输出
-- 3D轨迹独立选项卡（支持交互操作）
-- 实时状态反馈与进度显示
-- 支持中文界面
-
-***
-
-## 📦 环境配置要求
-
-### 系统要求
-
-- **操作系统**: Windows 10/11, macOS 10.14+, Ubuntu 18.04+
-- **Python版本**: Python 3.7 或更高版本（推荐3.8+）
-- **内存**: 建议4GB以上（处理大型bag文件时）
-- **磁盘空间**: 至少500MB可用空间
-
-### 依赖库安装
-
-#### ⚠️ 重要提示：推荐使用传统rosbag后端（需要完整ROS环境）
-
-本程序**强烈建议**在配置了完整ROS环境的系统中运行，使用传统`rosbag`工具进行数据解析，这是ROS官方提供的标准接口，具有**最佳的兼容性和稳定性**。
-
-如果您的系统没有配置ROS环境，程序会自动降级使用纯Python的`rosbags`库作为备选方案，但可能存在某些兼容性问题。
-
-#### 1. 安装Python环境
-
-确保已安装Python 3.7+。可通过以下命令检查：
+安装依赖：
 
 ```bash
-python --version
-# 或
-python3 --version
+python -m pip install -r requirements.txt
 ```
 
-如果未安装，请从 [Python官网](https://www.python.org/downloads/) 下载安装。
-
-#### 2. 配置ROS环境（推荐方案）
-
-##### 方案A：Ubuntu + ROS Noetic（最推荐）
-
-```bash
-# 更新软件包列表
-sudo apt-get update
-
-# 安装ROS Noetic的rosbag包
-sudo apt-get install ros-noetic-rosbag
-
-# 配置ROS环境变量（每次打开终端都需要执行）
-source /opt/ros/noetic/setup.bash
-
-# 验证安装成功
-python -c "import rosbag; print('✅ rosbag导入成功')"
-```
-
-##### 方案B：Ubuntu + ROS Melodic
-
-```bash
-sudo apt-get update
-sudo apt-get install ros-melodic-rosbag
-source /opt/ros/melodic/setup.bash
-
-# 验证安装
-python -c "import rosbag; print('✅ rosbag导入成功')"
-```
-
-##### 方案C：Docker容器运行ROS（跨平台通用）
-
-```bash
-# 拉取ROS Noetic桌面完整版镜像
-docker pull osrf/ros:noetic-desktop-full
-
-# 运行容器并挂载当前目录
-docker run -it --rm -v $(pwd):/workspace osrf/ros:noetic-desktop-full
-
-# 在容器内进入工作目录并运行程序
-cd /workspace && python main.py
-```
-
-##### 方案D：Windows WSL2 + ROS
-
-```bash
-# 1. 在Windows上安装WSL2和Ubuntu
-# 2. 在WSL2中按照方案A配置ROS Noetic
-# 3. 从Windows资源管理器访问Linux文件: \\wsl$\Ubuntu-20.04\home\<user>
-```
-
-#### 3. 安装Python依赖包
-
-项目提供了`requirements.txt`文件，包含所有必需的依赖库：
-
-```bash
-# 进入项目目录
-cd Demo1
-
-# 确保已source ROS环境
-source /opt/ros/noetic/setup.bash  # 或对应版本的setup.bash
-
-# 安装所有依赖（推荐使用虚拟环境）
-pip install -r requirements.txt
-```
-
-**或逐个安装核心依赖**：
-
-```bash
-# 数值计算与可视化
-pip install numpy matplotlib scipy pandas
-
-# GUI界面
-pip install PyQt5
-
-# 其他工具
-pip install pyyaml
-
-# 注意：rosbag和rospy已在ROS环境中预装，无需额外pip安装
-```
-
-#### 4. 备选方案：无ROS环境（不推荐）
-
-⚠️ **警告**：此方案可能存在兼容性问题，仅当无法使用完整ROS环境时才考虑！
-
-```bash
-# 安装纯Python实现的rosbags库
-pip install rosbags
-
-# 安装其他基础依赖
-pip install numpy matplotlib scipy pandas PyQt5 pyyaml
-
-# 运行时程序会自动检测并使用rosbags后端
-python main.py
-```
-
-**已知限制**：
-
-- 某些特殊消息类型可能无法正确解析
-- 可能遇到UTF-8解码错误
-- 解析成功率可能低于100%
-- 不支持所有ROS1 bag文件格式
-
-***
-
-## 🚀 快速开始
-
-### 方式一：使用GUI界面（推荐）
-
-#### 启动程序
+运行界面：
 
 ```bash
 python main.py
+python main.py -f /path/to/data.bag
 ```
 
-或指定bag文件路径直接启动：
+程序优先使用 ROS 环境提供的 `rosbag`；未检测到时使用 `rosbags`。
 
-```bash
-python main.py -f your_data.bag
+## 使用流程
+
+1. 在顶部工具栏选择缓存根目录；不设置时使用系统应用数据目录下的 `ROSDataTools/cache`。
+2. 打开 `.bag` 文件。程序计算路径、大小、修改时间和存储格式版本指纹。
+3. 有效缓存会直接复用；勾选“强制重建CSV”可重新导入。
+4. 在左侧话题表查看消息类型、数量、参考坐标、CSV状态和转换状态。双击位姿或点云话题进入对应分析流程。
+5. 在“坐标转换”页选择一个或多个 PointCloud2 话题以及目标坐标系。
+6. 检查自动读取的 TF 关系；需要时添加手动规则并先执行“验证关系”。
+7. 执行转换。全部时间点均可解析时才会注册转换结果；失败时保留原始 CSV 并显示诊断。
+8. 在建图页选择“优先使用已转换数据”“原始CSV”或“转换CSV”，再生成八叉树或占据栅格。
+
+导入和转换均在后台线程执行，可使用工具栏或转换页的取消命令。临时目录只会在任务完整成功后原子替换正式缓存。
+
+## 坐标转换规则
+
+点从源坐标系转换到目标坐标系时使用：
+
+```text
+p_target = R * p_source + t
 ```
 
-#### 操作步骤
+- TFMessage 中的变换按 ROS 语义解释为从 `child_frame_id` 到 `header.frame_id`。
+- `/tf_static` 变换对所有时间有效。
+- 动态 TF 的平移执行线性插值，旋转执行四元数 SLERP。
+- 禁止在动态 TF 时间范围之外外推；任一选中点云帧缺少路径或时间覆盖时任务失败。
+- 手动界面输入使用度，内部按 ROS 固定轴 Roll/Pitch/Yaw 约定转换为四元数。
+- “覆盖TF”直接使用手动源到目标变换，可补充缺失关系。
+- “TF后追加”先解析 TF 链，再在目标坐标系中应用手动修正。
+- 坐标图出现循环或一个子坐标系存在多个父坐标系时会拒绝转换。
 
-1. **打开Bag文件**
-   - 点击左侧面板"📂 打开Bag文件"按钮
-   - 或使用菜单 `文件 → 打开Bag文件...` (快捷键 Ctrl+O)
-   - 选择要分析的`.bag`文件
-2. **浏览话题列表**
-   - 加载完成后，左侧显示所有发现的话题
-   - 每个话题显示名称、消息类型和消息数量
-   - 右侧"📝 信息"标签页显示详细统计报告
-3. **选择目标话题进行数据分析**
+## CSV 缓存
 
-   **方法A - 使用快速按钮**：
-   - 点击左侧"🎯 常用目标话题"区域中的预设话题按钮
-   - 支持: `/Odometry`, `/path`, `/path_exp`, `/robot1/robot/cmd_vel`, `/robot1/robot/ground_truth`
-   **方法B - 手动选择**：
-   - 在话题列表中勾选感兴趣的话题
-   - 需要通过代码扩展支持自定义话题的数据提取
-4. **查看数据摘要**
-   - 提取成功后，右侧信息区显示该话题的详细统计数据：
-     - 数据点数量
-     - 时间范围和持续时间
-     - X/Y/Z坐标范围
-     - Roll/Pitch/Yaw角度范围
-5. **生成可视化图表**
+每个 bag 缓存目录包含：
 
-   点击左侧快速操作区域的按钮：
-   - **📈 绘制位置曲线**：X、Y、Z坐标随时间的变化曲线
-   - **📊 绘制姿态曲线**：Roll、Pitch、Yaw角度随时间的变化曲线
-   - **🗺️ 绘制2D轨迹**：XY平面的运动轨迹图（含起点终点标记）
-   - **🎛️ 综合仪表板**：多图表组合视图（位置、姿态、轨迹、统计）
-6. **应用滤波处理**
+```text
+<fingerprint>/
+  manifest.json
+  topics_summary.csv
+  topics/
+    <safe-topic-name>.csv
+  transformed/
+    <safe-topic-name>.csv
+```
 
-   a. **配置滤波参数**（在"🔧 滤波设置"区域）：
-   - 选择滤波类型（下拉菜单）
-   - 调整对应参数：
-     - *窗口大小*：滑动窗口的点数（1-51）
-     - *平滑系数α*：指数平滑的权重因子（0.01-1.0）
-     - *截止频率*：低通滤波器的截止频率（Hz）
-     - *过程噪声Q*：卡尔曼滤波的系统噪声参数
-     - *测量噪声R*：卡尔曼滤波的传感器噪声参数
-   b. **执行滤波**：
-   - 点击"✨ 应用滤波"按钮
-   - 程序自动对所有已提取的话题数据应用当前设置的滤波器
-   c. **查看效果**：
-   - 切换到"🔍 滤波对比"标签页
-   - 查看每个字段的详细统计对比（标准差降低百分比、RMSE、相关性等）
-   - 重新绘制图表时，会同时显示原始数据（实线）和滤波后数据（虚线）
-7. **导出结果**
-   - **导出数据**：点击"💾 导出数据(CSV)"将所有话题数据导出为CSV文件
-   - **保存图表**：点击"🖼️ 保存所有图表"将生成的图表保存为PNG/PDF等格式
+主要模式：
 
-### 方式二：命令行/脚本方式
+| 模式 | 关键列 |
+| --- | --- |
+| 位姿/速度 | `timestamp`, `frame_id`, `x`, `y`, `z`, `qw`, `qx`, `qy`, `qz`, `roll`, `pitch`, `yaw` |
+| PointCloud2 | `timestamp`, `frame_id`, `message_index`, `point_index`, `x`, `y`, `z` 及可解析的其他 PointField |
+| TF | `timestamp`, `parent_frame`, `child_frame`, `tx`, `ty`, `tz`, `qx`, `qy`, `qz`, `qw`, `is_static` |
+| 其他消息 | `timestamp`, `header_timestamp`, `frame_id`, `data_json` |
 
-适合批量处理或自动化场景：
+未知消息的嵌套字段在 `data_json` 中使用点分名称扁平化；数组保存为 JSON，字节数据使用 Base64。`manifest.json` 记录话题到实际文件名、数据模式、消息数、CSV 行数、参考坐标及转换配置的映射。
+
+## Python API
 
 ```python
 from bag_parser import BagParser
-from data_visualizer import DataVisualizer
-from filter_processor import FilterProcessor, FilterConfig
 
-# 1. 解析bag文件
-parser = BagParser('your_data.bag')
-topics = parser.parse_bag()
+parser = BagParser("flight.bag", cache_dir="D:/ros-cache")
+topics = parser.parse_bag()                # 自动复用有效缓存
+pose = parser.extract_pose_data("/odom")  # 每次从CSV读取
 
-# 2. 打印统计信息
-print(parser.get_statistics_report())
+for chunk in parser.iter_topic_chunks("/points", chunk_size=50000):
+    print(chunk[["x", "y", "z"]].shape)
 
-# 3. 提取特定话题的位姿数据
-pose_data = parser.extract_pose_data('/Odometry')
-
-# 4. 创建可视化器并添加数据
-visualizer = DataVisualizer()
-visualizer.add_pose_data('/Odometry', pose_data)
-
-# 5. 绘制图表
-fig_pos = visualizer.plot_position_time(save_path='position.png')
-fig_ori = visualizer.plot_orientation_time(save_path='orientation.png')
-fig_traj = visualizer.plot_2d_trajectory(save_path='trajectory.png')
-
-# 6. 应用滤波
-processor = FilterProcessor()
-config = FilterConfig(filter_type='kalman', process_noise=0.01, measurement_noise=0.1)
-filtered_pose = processor.apply_filter_to_pose_data(pose_data, config)
-
-# 7. 添加滤波后数据并对比
-visualizer.add_pose_data('/Odometry', filtered_pose, 'filtered')
-fig_compare = visualizer.plot_comparison('/Odometry', 'x', save_path='comparison.png')
-
-# 8. 显示所有图表
-visualizer.show_all_plots()
+for xyz in parser.iter_pointcloud_arrays("/points", variant="transformed"):
+    process(xyz)
 ```
 
-***
-
-## 📚 功能模块详细介绍
-
-### 1. 数据提取模块 (`bag_parser.py`)
-
-#### 核心类：`BagParser`
-
-**主要方法**：
-
-| 方法                              | 功能         | 返回值                   |
-| ------------------------------- | ---------- | --------------------- |
-| `parse_bag()`                   | 解析整个bag文件  | Dict\[str, TopicInfo] |
-| `get_all_topics()`              | 获取所有话题信息列表 | List\[TopicInfo]      |
-| `extract_pose_data(topic_name)` | 提取指定位姿数据   | PoseData对象            |
-| `export_topics_to_csv(dir)`     | 导出数据到CSV   | bool                  |
-| `get_statistics_report()`       | 生成文本统计报告   | str                   |
-
-**支持的ROS消息类型**：
-
-- `nav_msgs/Odometry` - 里程计数据
-- `geometry_msgs/PoseStamped` - 位姿消息
-- `geometry_msgs/PoseWithCovarianceStamped` - 带协方差的位姿
-- `nav_msgs/Path` - 路径消息（提取最新位置点）
-- `geometry_msgs/Twist` - 速度数据（线速度+角速度）
-- `geometry_msgs/TwistStamped` - 带时间戳的速度
-- `geometry_msgs/Vector3Stamped` - 三维向量
-- `sensor_msgs/Imu` - IMU数据
-
-**数据结构**：
+坐标转换：
 
 ```python
-@dataclass
-class TopicInfo:
-    name: str           # 话题名称
-    msg_type: str       # 消息类型
-    message_count: int  # 消息数量
-    start_time: float   # 开始时间戳(s)
-    end_time: float     # 结束时间戳(s)
-    duration: float     # 持续时间(s)
-
-@dataclass
-class PoseData:
-    timestamp: np.ndarray      # 时间戳数组
-    x, y, z: np.ndarray        # 位置坐标(m)
-    roll, pitch, yaw: np.ndarray  # 姿态角(rad)
-    quaternion_w/x/y/z: np.ndarray  # 四元数分量
-```
-
-### 2. 数据可视化模块 (`data_visualizer.py`)
-
-#### 核心类：`DataVisualizer`
-
-**绘图函数**：
-
-| 函数名                       | 功能描述                  | 输出      |
-| ------------------------- | --------------------- | ------- |
-| `plot_position_time()`    | X/Y/Z随时间变化曲线          | 3×1子图   |
-| `plot_orientation_time()` | Roll/Pitch/Yaw随时间变化曲线 | 3×1子图   |
-| `plot_2d_trajectory()`    | XY平面轨迹投影              | 单图      |
-| `plot_3d_trajectory()`    | 三维空间轨迹                | 3D交互图   |
-| `plot_comparison()`       | 单字段滤波前后对比 + 残差        | 2×1子图   |
-| `create_dashboard()`      | 综合仪表板                 | 2×2子图布局 |
-
-**特性**：
-
-- 自动检测并显示中文字体
-- 支持同时显示原始数据和滤波后数据
-- 可自定义图表尺寸、颜色、保存格式
-- 所有图表包含网格线、图例、轴标签
-
-### 3. 滤波处理模块 (`filter_processor.py`)
-
-#### 核心类：`FilterProcessor`
-
-**支持的7种滤波算法**：
-
-#### ① 滑动平均滤波 (Moving Average)
-
-```
-适用场景：高频随机噪声去除
-原理：y[i] = mean(x[i-k]) for k in window
-特点：简单高效，但引入相位延迟
-参数：window_size (窗口大小，建议3-15)
-```
-
-#### ② 加权滑动平均 (Weighted Moving Average)
-
-```
-适用场景：需保留信号局部特征
-原理：三角权重，中心点权重最高
-特点：减少相位延迟，边缘保持更好
-参数：window_size
-```
-
-#### ③ 指数加权移动平均 (Exponential MA)
-
-```
-适用场景：实时数据流平滑
-原理：y[i] = α*x[i] + (1-α)*y[i-1]
-特点：无需窗口大小，计算效率高
-参数：alpha (0.01-1.0，越小越平滑)
-```
-
-#### ④ 中值滤波 (Median Filter)
-
-```
-适用场景：脉冲噪声（椒盐噪声）去除
-原理：用窗口内中位数替代中心值
-特点：保持边缘锐利，对高斯噪声效果一般
-参数：window_size (建议奇数3-9)
-```
-
-#### ⑤ 卡尔曼滤波 (Kalman Filter)
-
-```
-适用场景：高斯白噪声下的最优估计
-原理：基于状态空间的递归最优估计
-特点：理论最优（均方误差最小），需调参
-参数：process_noise (过程噪声Q), measurement_noise (测量噪声R)
-调参技巧：
-  - 测量噪声大 → 增大R
-  - 系统变化快 → 增大Q
-```
-
-#### ⑥ 巴特沃斯低通滤波 (Butterworth Low-pass)
-
-```
-适用场景：滤除特定频率以上的成分
-原理：IIR滤波器，通带最大平坦幅频响应
-特点：频率选择性明确，可能产生振铃效应
-参数：cutoff_freq (截止频率Hz), order (阶数2-6)
-```
-
-#### ⑦ Savitzky-Golay滤波
-
-```
-适用场景：光谱数据、需保留峰值特征
-原理：局部多项式拟合平滑
-特点：保留高阶矩，峰值高度宽度不变
-参数：window_size (多项式阶数自动设为window//4)
-```
-
-**其他实用功能**：
-
-| 方法                              | 功能                      |
-| ------------------------------- | ----------------------- |
-| `remove_outliers()`             | 异常值检测剔除（IQR/Z-Score等方法） |
-| `interpolate_missing()`         | 缺失值插值填补（线性/三次/最近邻）      |
-| `modify_data_point()`           | 手动修改单个数据点               |
-| `get_filter_comparison_stats()` | 计算滤波效果统计指标              |
-| `print_filter_report()`         | 生成详细的滤波效果文本报告           |
-
-**统计指标说明**：
-
-- **标准差降低%**：衡量平滑程度，越高越平滑
-- **RMSE**：原始与滤波数据的均方根误差
-- **相关性**：衡量信号形状保留程度（1.0=完全保留）
-- **SNR改善(dB)**：估算的信噪比提升分贝数
-
-### 4. 主程序 (`main.py`)
-
-#### GUI界面结构
-
-```
-┌──────────────────────────────────────────────────────────────────┐
-│  菜单栏: 文件 | 视图 | 帮助                                      │
-├──────────────────────┬───────────────────────────────────────────┤
-│                      │                                           │
-│  左侧纵向选项卡面板   │         右侧显示区域                       │
-│                      │                                           │
-│ ┌──────────────────┐ │  ┌───────────────────────────────────────┐│
-│ │ [加载数据] [数据处理]│ │  │ [信息] [图表] [3D轨迹] [滤波对比]    ││
-│ │                  │ │  │                                       ││
-│ │ ┌──────────────┐ │ │  │                                       ││
-│ │ │ 📁 文件操作   │ │ │  │     数据/图表/报告显示区域              ││
-│ │ └──────────────┘ │ │  │                                       ││
-│ │ ┌──────────────┐ │ │  │                                       ││
-│ │ │ 📋 话题列表   │ │ │  │                                       ││
-│ │ └──────────────┘ │ │  │                                       ││
-│ │ ┌──────────────┐ │ │  │                                       ││
-│ │ │ ℹ️ INFO日志   │ │ │  │                                       ││
-│ │ └──────────────┘ │ │  └───────────────────────────────────────┘│
-│ │                  │ │                                           │
-│ │ ┌──────────────┐ │ │                                           │
-│ │ │ 📋 话题提取   │ │ │  话题按钮：支持=蓝色/不支持=灰色           │
-│ │ └──────────────┘ │ │                                           │
-│ │ ┌──────────────┐ │ │                                           │
-│ │ │ 🔧 滤波设置   │ │ │                                           │
-│ │ └──────────────┘ │ │                                           │
-│ │ ┌──────────────┐ │ │                                           │
-│ │ │ 📊 绘图功能   │ │ │                                           │
-│ │ └──────────────┘ │ │                                           │
-│ │ ┌──────────────┐ │ │                                           │
-│ │ │ 💾 数据导出   │ │ │                                           │
-│ │ └──────────────┘ │ │                                           │
-│ └──────────────────┘ │                                           │
-├──────────────────────┴───────────────────────────────────────────┤
-│  状态栏: 就绪 | 进度条                                            │
-└──────────────────────────────────────────────────────────────────┘
-```
-
-**关键组件**：
-
-- **后台线程加载**：避免UI卡顿，大文件也能流畅操作
-- **多选话题支持**：可同时分析多个话题并进行对比
-- **实时反馈**：状态栏显示当前操作进度和结果
-- **快捷键支持**：Ctrl+O打开文件，Ctrl+E导出，Ctrl+S保存
-
-***
-
-## 🔧 参数调优指南
-
-### 滤波器选择建议
-
-| 数据特征    | 推荐滤波器          | 典型参数                     |
-| ------- | -------------- | ------------------------ |
-| 高频白噪声   | Moving Average | window=5-11              |
-| 缓慢趋势+噪声 | Exponential MA | alpha=0.2-0.4            |
-| 脉冲干扰    | Median         | window=3-7               |
-| 高精度传感器  | Kalman         | Q=0.001-0.01, R=0.05-0.5 |
-| 已知噪声频率  | Butterworth    | cutoff=噪声频率×1.5          |
-| 光谱/波形数据 | Savitzky-Golay | window=11-21             |
-| 需要实时处理  | Exponential MA | alpha=0.3-0.5            |
-
-### 性能优化建议
-
-1. **大型bag文件 (>100MB)**：
-   - 先使用`parse_bag()`获取话题概览
-   - 只提取需要的话题数据
-   - 考虑降采样后再可视化
-2. **大量数据点 (>10000)**：
-   - 使用较小的滤波窗口
-   - 优先选择EMA或卡尔曼滤波（O(n)复杂度）
-   - 分段处理和绘图
-3. **内存不足时**：
-   - 关闭不需要的图表窗口
-   - 定期调用`visualizer.close_all_figures()`
-   - 减少同时加载的话题数量
-
-***
-
-## ❓ 常见问题解决
-
-### Q1: 安装rosbag失败
-
-**问题现象**：
-
-```
-ERROR: Could not find a version that satisfies the requirement rosbag
-```
-
-**解决方案**：
-
-- **Windows/macOS系统**：尝试安装纯Python版本
-  ```bash
-  pip install rosbag  # 如果ROS未安装
-  ```
-- **Linux系统**：确保已安装ROS并source环境
-  ```bash
-  source /opt/ros/<distro>/setup.bash
-  pip install rosbag
-  ```
-
-### Q2: 中文显示乱码或方框
-
-**问题现象**：图表中的中文标题显示为方框或乱码
-
-**解决方案**：
-
-1. 安装中文字体（如SimHei、Microsoft YaHei）
-2. 在代码开头添加字体配置：
-   ```python
-   import matplotlib.pyplot as plt
-   plt.rcParams['font.sans-serif'] = ['SimHei']
-   plt.rcParams['axes.unicode_minus'] = False
-   ```
-3. 或修改`data_visualizer.py`中的字体设置
-
-### Q3: 无法打开某些.bag文件
-
-**可能原因及解决**：
-
-- **文件损坏**：检查文件完整性，尝试在其他工具中打开
-- **ROS版本不匹配**：确认bag文件是ROS1格式（非ROS2）
-- **权限问题**：确保有文件的读取权限
-- **路径问题**：使用绝对路径而非相对路径
-
-### Q4: 某些话题无法提取位姿数据
-
-**原因**：
-
-- 该话题的消息类型不包含位姿字段（如`cmd_vel`是速度指令）
-- 消息结构与预期不符
-
-**解决方法**：
-
-- 查看该话题的实际消息类型（在信息面板中可见）
-- 如需支持新类型，需扩展`bag_parser.py`中的`_extract_pose_from_message()`方法
-
-### Q5: 滤波后数据出现相位延迟
-
-**现象**：滤波后的曲线相对于原始数据有时间偏移
-
-**原因**：因果滤波器（如MA、EMA）固有的延迟特性
-
-**缓解方法**：
-
-- 使用更小的窗口大小
-- 尝试零相位滤波（如巴特沃斯的filtfilt模式）
-- 对非实时应用，可考虑Savitzky-Golay滤波
-
-### Q6: GUI界面无响应
-
-**原因**：正在处理大型数据或复杂计算
-
-**解决**：
-
-- 等待几秒钟（程序使用多线程，通常不会长时间卡死）
-- 检查控制台是否有错误输出
-- 减少数据量后重试
-- 任务管理器中确认进程仍在运行
-
-### Q7: 图表保存失败或空白
-
-**排查步骤**：
-
-1. 确保保存目录存在且有写入权限
-2. 检查磁盘空间是否充足
-3. 尝试不同的图片格式（PNG/PDF/SVG）
-4. 降低DPI设置（默认300，可改为150）
-
-### Q8: 如何在没有ROS的机器上运行？
-
-**方案**：安装独立的rosbag库
-
-```bash
-pip install roscpp_numpy empy osqp catkin_pkg
-pip install rosbag
-```
-
-**限制**：只能读取已录制好的.bag文件，无法连接实时ROS系统
-
-***
-
-## 📊 示例数据与运行结果
-
-### 示例场景
-
-假设有一个机器人导航实验的bag文件，包含以下话题：
-
-- `/Odometry` - 里程计数据（2000条消息）
-- `/path` - 规划路径（500条消息）
-- `/robot1/robot/cmd_vel` - 速度指令（3000条消息）
-- `/robot1/robot/ground_truth` - 真实位姿（2000条消息）
-
-### 预期输出示例
-
-#### 1. 位置-时间曲线图 (position\_time.png)
-
-![位置曲线示例](docs/example_position.png)
-
-- 显示X/Y/Z三个坐标随时间变化
-- 不同颜色代表不同话题
-- 实线=原始数据，虚线=滤波后数据
-- 包含网格线和清晰图例
-
-#### 2. 姿态-时间曲线图 (orientation\_time.png)
-
-![姿态曲线示例](docs/example_orientation.png)
-
-- Roll/Pitch/Yaw角度以度为单位显示
-- Yaw角通常呈现单调变化（旋转累积）
-- Roll和Pitch在小范围内波动
-
-#### 3. 2D轨迹图 (trajectory\_2d.png)
-
-![2D轨迹示例](docs/example_trajectory_2d.png)
-
-- XY平面投影的运动轨迹
-- 圆形标记起点，方形标记终点
-- 可观察机器人运动模式和覆盖范围
-
-#### 4. 滤波对比报告示例
-
-```
-============================================================
-滤波器: 卡尔曼滤波
-============================================================
-
-话题: /Odometry
-----------------------------------------
-
-  字段: X
-    标准差降低: 45.23%
-    RMSE: 0.023456
-    相关性: 0.9876
-
-  字段: Y
-    标准差降低: 42.87%
-    RMSE: 0.031234
-    相关性: 0.9854
-
-  字段: Z
-    标准差降低: 38.56%
-    RMSE: 0.008765
-    相关性: 0.9923
-```
-
-### 快速测试代码
-
-如果没有实际的bag文件，可以使用模拟数据进行测试：
-
-```python
-import numpy as np
-from bag_parser import PoseData
-from data_visualizer import DataVisualizer
-from filter_processor import FilterProcessor, FilterConfig
-
-# 生成模拟数据
-n = 200
-t = np.linspace(0, 10, n)
-
-test_pose = PoseData(
-    timestamp=t,
-    x=np.sin(t) + np.random.normal(0, 0.05, n),
-    y=np.cos(t) + np.random.normal(0, 0.05, n),
-    z=np.linspace(0, 2, n),
-    roll=np.random.normal(0, 0.02, n),
-    pitch=np.random.normal(0, 0.02, n),
-    yaw=t * 0.3,
-    quaternion_w=np.ones(n),
-    quaternion_x=np.zeros(n),
-    quaternion_y=np.zeros(n),
-    quaternion_z=np.zeros(n)
+from coordinate_transform import ManualTransformRule, PointCloudTransformer, TransformGraph
+
+graph = TransformGraph.from_store(parser.store)
+rule = ManualTransformRule(
+    topic="/points", source_frame="lidar", target_frame="map",
+    tx=0.2, ty=0.0, tz=0.5, roll=0, pitch=0, yaw=90,
+    mode="override",
 )
-
-# 可视化
-viz = DataVisualizer()
-viz.add_pose_data('/simulated_robot', test_pose)
-
-# 绘制各种图表
-viz.plot_position_time(save_path='test_position.png')
-viz.plot_orientation_time(save_path='test_orientation.png')
-viz.plot_2d_trajectory(save_path='test_trajectory.png')
-
-# 应用滤波测试
-processor = FilterProcessor()
-config = FilterConfig(filter_type='moving_average', window_size=7)
-filtered = processor.apply_filter_to_pose_data(test_pose, config)
-
-viz.add_pose_data('/simulated_robot', filtered, 'filtered')
-viz.create_dashboard(save_path='test_dashboard.png')
-
-print("测试完成！请查看 ./ 目录下生成的图片文件")
+output = PointCloudTransformer(parser.store, graph).transform_topic(
+    "/points", "map", rule
+)
 ```
 
-运行上述代码将生成以下文件（无需真实bag文件）：
+### v3 API 迁移
 
-- `test_position.png` - 位置曲线
-- `test_orientation.png` - 姿态曲线
-- `test_trajectory.png` - 2D轨迹
-- `test_dashboard.png` - 综合仪表板
+- `BagParser.raw_data` 和 `pose_data_cache` 已移除。
+- 使用 `iter_topic_chunks()` 或 `iter_pointcloud_arrays()` 处理大数据。
+- `extract_pose_data()` 保持兼容，但每次都读取 CSV。
+- `extract_pointcloud2_data()` 仍可用于小点云兼容场景；大点云应使用分块接口。
+- `TopicInfo` 新增 `frame_ids`、`csv_path`、`csv_row_count` 和 `cache_state`。
 
-***
+## 支持的消息类型
 
-## 📁 项目文件结构
+- `nav_msgs/Odometry`
+- `nav_msgs/Path`
+- `geometry_msgs/PoseStamped`
+- `geometry_msgs/PoseWithCovarianceStamped`
+- `geometry_msgs/Twist` / `TwistStamped`
+- `geometry_msgs/Vector3Stamped`
+- `sensor_msgs/Imu`
+- `sensor_msgs/PointCloud2`
+- `tf2_msgs/TFMessage`
 
-```
-Demo1/
-├── main.py                 # 主程序入口（GUI界面）
-├── bag_parser.py           # Bag文件解析模块
-├── data_visualizer.py      # 数据可视化模块
-├── filter_processor.py     # 滤波处理模块
-├── requirements.txt        # 依赖库清单
-├── README.md               # 本文档
-│
-├── exported_data/          # CSV导出目录（运行后生成）
-│   ├── topics_summary.csv
-│   └── <topic>_data.csv
-│
-├── plots/                  # 图表保存目录（运行后生成）
-│   ├── position_time.png
-│   ├── orientation_time.png
-│   ├── trajectory_2d.png
-│   └── ...
-│
-└── temp_plots/             # 临时图表缓存
-```
+其他消息同样会写入通用 CSV，但不会自动加入位姿、滤波或建图工作流。
 
-***
-
-## 🔬 扩展开发指南
-
-### 添加新的滤波算法
-
-在`filter_processor.py`的`FilterProcessor`类中：
-
-1. 添加新的滤波方法（以`_`开头的私有方法）
-2. 在`apply_filter()`方法的`filter_methods`字典中注册
-3. 在`available_filters`列表中添加名称
-4. 在GUI的`main.py`中更新下拉菜单选项
-
-**示例**：添加高斯滤波
-
-```python
-def _gaussian_filter(self, data, config):
-    from scipy.ndimage import gaussian_filter1d
-    sigma = config.window_size / 3.0  # 将窗口大小转换为sigma
-    return gaussian_filter1d(data, sigma=sigma, mode='reflect')
-```
-
-### 支持新的ROS消息类型
-
-在`bag_parser.py`的`BagParser._extract_pose_from_message()`方法中添加对新消息结构的解析逻辑：
-
-```python
-elif hasattr(msg, 'your_custom_field'):
-    # 解析自定义消息结构
-    position = (msg.x, msg.y, msg.z)
-    quaternion = (msg.qw, msg.qx, msg.qy, msg.qz)
-    return (position, quaternion)
-```
-
-### 自定义可视化样式
-
-通过修改`data_visualizer.py`中的绘图函数，可以自定义：
-
-- 颜色方案（`self.colors`列表）
-- 线型（`self.line_styles`列表）
-- 图表尺寸（`figsize`参数）
-- 字体和字号
-
-***
-
-## 📄 许可证
-
-本项目仅供学习和研究使用。
-
-***
-
-## 🤝 贡献指南
-
-欢迎提交Issue和Pull Request来改进本项目！
-
-### 开发规范
-
-- 遵循PEP 8代码风格
-- 为新增功能提供完整注释
-- 更新本文档的相关章节
-- 确保向后兼容性
-
-***
-
-## 📞 技术支持
-
-如有问题，请：
-
-1. 查看"常见问题解决"章节
-2. 检查GitHub Issues是否已有类似问题
-3. 提交新的Issue并提供：
-   - 操作系统和Python版本
-   - 完整的错误信息截图
-   - 复现步骤
-   - bag文件的基本信息（大小、话题数等）
-
-***
-
-## ⚠️ 常见问题快速解决
-
-### 问题：遇到 "utf-8 codec can't decode byte" 错误
-
-**症状**：
-
-```
-解析消息时出错: 'utf-8' codec can't decode byte 0xc2 in position 11
-```
-
-**原因**：rosbags库在解析某些消息类型时遇到编码问题
-
-**解决方案（按推荐顺序）**：
-
-#### ✅ 方案1：运行诊断工具（立即尝试）
+## 测试
 
 ```bash
-python diagnose.py your_file.bag
+python -m unittest discover -v
 ```
 
-查看每个话题的成功率统计
+测试覆盖 CSV 原子缓存、指纹失效、分块读取、PointCloud2 字段解析、刚体变换、TF 插值与错误路径、手动规则、八叉树、占据栅格和既有 v3.4/v3.5 功能。
 
-#### ✅ 方案2：安装完整依赖包
+## 故障排查
 
-```bash
-pip install rosbags[all]
-```
+- 未检测到 bag 后端：在 ROS1 终端中启动程序，或确认已安装 `rosbags`。
+- CSV 缓存无写入权限：通过工具栏改用可写缓存目录。
+- 转换提示时间覆盖缺失：检查点云 `header_timestamp` 是否位于动态 TF 样本范围内，或添加手动覆盖规则。
+- 转换提示多父帧/循环：修正 bag 内 TF 数据或移除冲突关系；程序不会猜测路径。
+- 转换 CSV 占用过大：清理当前缓存后仅重新处理需要的话题；原始 bag 不受影响。
+- 更详细的 ROS 后端问题参见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。
 
-#### ✅ 方案3：使用Docker容器（最稳定）
+## 版本历史
 
-详见 [TROUBLESHOOTING.md](./TROUBLESHOOTING.md)
+### v4.0.0 (2026-07-18)
 
-#### ✅ 方案4：使用传统ROS环境（如果有条件）
+- rosbag 单次流式解析并按话题写入可复用 CSV 缓存。
+- 移除全量消息内存字典，增加分块读取和磁盘建图路径。
+- 新增 `header.frame_id`、`/tf`、`/tf_static` 坐标图解析和时间插值。
+- 新增点云手动平移/RPY旋转、TF覆盖/追加以及独立转换CSV。
+- 新增缓存工具栏、话题数据表、坐标转换工作页、后台进度与取消。
+- README、Python API 和版本历史同步至 v4。
 
-```bash
-# 在Ubuntu + ROS环境中
-parser = BagParser('file.bag', backend='rosbag')
-```
+### v3.5.0
 
-**注意**：程序已优化错误处理，会自动跳过无法解析的消息并显示成功率。如果成功率 > 70%，分析结果仍然有效！
+- 管道范围同步到位置曲线并支持参数实时预览。
 
-**详细文档**：请查看 [TROUBLESHOOTING.md](./TROUBLESHOOTING.md) 获取完整的故障排除指南。
+### v3.4.0
 
-***
+- 新增管道范围可视化和原始/滤波数据显示模式。
 
-## 📝 版本历史
+### v3.3.0
 
-### v2.2.0 (2026-04-27)
-- ✅ 新增八叉树地图生成模块（octree_map.py）
-- ✅ 新增八叉树可视化模块（octree_visualizer.py）
-- ✅ 新增sensor_msgs/PointCloud2话题支持（点云数据提取）
-- ✅ 八叉树建图自动检测PointCloud2话题，优先使用点云数据
-- ✅ 支持体素大小、深度、密度阈值等参数配置
-- ✅ 支持高度阈值分层显示（剥离顶部冗余结构）
-- ✅ 支持4种颜色映射方案（高度/密度/深度/自定义）
-- ✅ 支持透明度、边界线、渲染质量等可视化配置
-- ✅ 3D体素渲染、2D俯视投影、统计分析图表
-- ✅ 体素数据导出（NPZ格式）
-- ✅ 点查询和射线投射功能
-- ✅ 35个单元测试全部通过
-- ✅ UI集成：新增八叉树选项卡和参数配置面板
+- 新增时间到位置到局部地图索引、局部地图重构和轨迹时间过滤。
 
-### v2.1.0 (2026-04-27)
+### v3.2.0
 
-- ✅ 修复nav\_msgs/Path类型2D/3D图连线到原点的问题
-- ✅ 新增geometry\_msgs/Twist类型数据提取支持（线速度+角速度）
-- ✅ 常用话题改为动态话题列表（根据bag文件自动生成）
-- ✅ 不支持的话题类型灰色显示并弹窗提示
-- ✅ 快速操作模块改为"绘图功能"模块
-- ✅ 新增"数据导出"独立模块
-- ✅ 新增is\_topic\_supported()方法检查话题支持状态
+- 新增二维坐标修正、实际/期望轨迹叠加和轨迹显示控制。
 
-### v2.0.0 (2026-04-27)
+### v3.1.0
 
-- ✅ 3D交互式轨迹可视化（独立选项卡）
-- ✅ 界面重组为左侧纵向选项卡（加载数据+数据处理）
-- ✅ 新增INFO日志窗口（捕获控制台输出）
-- ✅ 修复QTextCursor跨线程错误
-- ✅ 修复QListWidget的setItemSelected属性错误
-- ✅ 修复FilterConfig不可哈希类型错误
-- ✅ 图表内嵌预览功能（matplotlib canvas嵌入Qt）
-- ✅ 中文字体自动适配
-- ✅ 重新加载bag文件时完全数据清除
+- 修复占据栅格射线投射，增加多视图和位置指示。
 
-### v1.0.0 (2026-04-27)
+### v3.0.0
 
-- ✅ 初始版本发布
-- ✅ 完整的bag文件解析功能
-- ✅ 7种滤波算法实现
-- ✅ GUI界面和命令行双模式
-- ✅ 数据导出和可视化功能
-- ✅ 详细的使用文档
+- 重组界面并新增全局/局部占据栅格。
 
-***
+### v2.2.0
 
-**祝您使用愉快！如有任何问题，欢迎随时反馈。** 🎉
+- 新增 PointCloud2、八叉树建图和可视化。
+
+### v2.1.0
+
+- 修复 Path 轨迹，增加 Twist 支持和动态话题列表。
+
+### v2.0.0
+
+- 新增 3D 轨迹、内嵌图表、日志和数据重置。
+
+### v1.0.0
+
+- 初始 ROS bag 解析、滤波、绘图和 CSV 导出版本。

@@ -2,13 +2,16 @@
 """
 ROS Bag文件数据处理与可视化系统 - 主程序
 功能：提供图形用户界面，整合所有功能模块
-版本：3.5.0 - 管道范围位置曲线同步 + 实时预览
+版本：4.0.0 - CSV磁盘缓存 + 点云坐标转换
 """
 
 import sys
 import os
 import io
+import argparse
+import shutil
 import numpy as np
+from pathlib import Path
 from typing import Optional
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QHBoxLayout, QTabWidget, QPushButton, QLabel,
@@ -16,9 +19,12 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QSpinBox, QDoubleSpinBox, QGroupBox, QFormLayout,
                              QMessageBox, QSplitter, QProgressBar, QStatusBar,
                              QAction, QMenu, QMenuBar, QDialog, QLineEdit,
-                             QScrollArea, QCheckBox, QSlider)
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QObject, QSettings
+                             QScrollArea, QCheckBox, QSlider, QTableWidget,
+                             QTableWidgetItem, QHeaderView, QAbstractItemView,
+                             QToolBar, QStyle)
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QObject, QSettings, QUrl
 from PyQt5.QtGui import QIcon, QFont, QTextCursor
+from PyQt5.QtGui import QDesktopServices
 
 from bag_parser import BagParser, TopicInfo, PoseData
 from data_visualizer import DataVisualizer
@@ -26,6 +32,8 @@ from filter_processor import FilterProcessor, FilterConfig
 from octree_map import OctreeMap, OctreeConfig
 from octree_visualizer import OctreeVisualizer
 from occupancy_grid import OccupancyGridMap, OccupancyGridConfig, CoordinateTransformer, TrajectoryOverlay
+from coordinate_transform import (ManualTransformRule, PointCloudTransformer,
+                                  TransformGraph)
 
 import matplotlib
 matplotlib.use('Qt5Agg')
@@ -72,21 +80,71 @@ class ConsoleStream(io.TextIOBase):
 class BagLoadingThread(QThread):
     loading_finished = pyqtSignal(object)
     error_occurred = pyqtSignal(str)
-    progress_update = pyqtSignal(str)
+    progress_update = pyqtSignal(str, int, int)
 
-    def __init__(self, bag_path: str):
+    def __init__(self, bag_path: str, cache_dir: Optional[str] = None,
+                 force_rebuild: bool = False):
         super().__init__()
         self.bag_path = bag_path
+        self.cache_dir = cache_dir
+        self.force_rebuild = force_rebuild
 
     def run(self):
         try:
-            self.progress_update.emit("正在初始化解析器...")
-            parser = BagParser(self.bag_path)
-            self.progress_update.emit("正在读取bag文件...")
-            parser.parse_bag()
+            self.progress_update.emit("正在初始化解析器...", 0, 0)
+            parser = BagParser(self.bag_path, cache_dir=self.cache_dir)
+            parser.parse_bag(
+                force_rebuild=self.force_rebuild,
+                progress=lambda stage, current, total: self.progress_update.emit(
+                    "正在复用CSV缓存..." if stage == "cache" else "正在导入并写入CSV...",
+                    current, total),
+                cancelled=self.isInterruptionRequested,
+            )
             self.loading_finished.emit(parser)
         except Exception as e:
             self.error_occurred.emit(f"加载失败: {str(e)}")
+
+
+class PointCloudTransformThread(QThread):
+    transform_finished = pyqtSignal(list)
+    error_occurred = pyqtSignal(str)
+    progress_update = pyqtSignal(str, int, int)
+
+    def __init__(self, parser, topics, target_frame, rules):
+        super().__init__()
+        self.parser = parser
+        self.topics = topics
+        self.target_frame = target_frame
+        self.rules = {rule.topic: rule for rule in rules if rule.enabled}
+
+    def run(self):
+        try:
+            graph = TransformGraph.from_store(self.parser.store)
+            transformer = PointCloudTransformer(self.parser.store, graph)
+            for topic in self.topics:
+                rule = self.rules.get(topic)
+                for chunk in self.parser.iter_topic_chunks(
+                    topic, chunk_size=50000, usecols=["header_timestamp", "frame_id"]):
+                    for timestamp, source in chunk.drop_duplicates().itertuples(index=False):
+                        if rule and rule.mode == "override":
+                            if str(source) != rule.source_frame or self.target_frame != rule.target_frame:
+                                raise ValueError(f"{topic}: 手动覆盖规则与点云坐标系不匹配")
+                        else:
+                            graph.resolve(str(source), self.target_frame, float(timestamp))
+            outputs = []
+            for index, topic in enumerate(self.topics, start=1):
+                self.progress_update.emit(f"正在转换 {topic}", index - 1, len(self.topics))
+                path = transformer.transform_topic(
+                    topic, self.target_frame, self.rules.get(topic),
+                    progress=lambda count, name=topic: self.progress_update.emit(
+                        f"{name}: 已处理 {count} 点", index - 1, len(self.topics)),
+                    cancelled=self.isInterruptionRequested,
+                )
+                outputs.append(str(path))
+            self.progress_update.emit("坐标转换完成", len(self.topics), len(self.topics))
+            self.transform_finished.emit(outputs)
+        except Exception as exc:
+            self.error_occurred.emit(str(exc))
 
 
 class MainWindow(QMainWindow):
@@ -110,6 +168,11 @@ class MainWindow(QMainWindow):
         self._gt_timestamps = None
         self._pipe_upper_data = None
         self._pipe_lower_data = None
+        self.settings = QSettings("ROSDataTools", "ROSDataTools")
+        self.custom_cache_dir = self.settings.value("cache_dir", "", type=str)
+        self.force_rebuild_cache = False
+        self._thread = None
+        self._transform_thread = None
 
         self.plot_canvas = None
         self._plot_toolbar = None
@@ -125,10 +188,11 @@ class MainWindow(QMainWindow):
         self._topic_buttons_pose = []
         self._topic_buttons_map = []
 
-        self.setWindowTitle("ROS Bag数据分析与可视化系统")
+        self.setWindowTitle("ROS Data Tools 4.0")
         self.setGeometry(100, 100, 1500, 900)
         self.setMinimumSize(1200, 700)
         self._setup_ui()
+        self._create_app_toolbar()
         self._create_menu_bar()
         self._create_status_bar()
         self._setup_console_redirect()
@@ -175,11 +239,27 @@ class MainWindow(QMainWindow):
         fl.addWidget(self.lbl_file)
         lay.addWidget(fg)
 
-        tg = QGroupBox("📋 话题列表")
+        tg = QGroupBox("话题数据")
         tl = QVBoxLayout(tg)
-        self.list_topics = QListWidget()
-        self.list_topics.setSelectionMode(QListWidget.MultiSelection)
-        tl.addWidget(self.list_topics)
+        self.topic_filter = QLineEdit()
+        self.topic_filter.setPlaceholderText("按名称、类型或坐标系筛选")
+        self.topic_filter.textChanged.connect(self._filter_topic_table)
+        tl.addWidget(self.topic_filter)
+        self.topic_table = QTableWidget(0, 6)
+        self.topic_table.setHorizontalHeaderLabels(
+            ["话题", "消息类型", "消息数", "参考坐标", "CSV", "转换"])
+        self.topic_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.topic_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.topic_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.topic_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.topic_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.topic_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        self.topic_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.topic_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.topic_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.topic_table.doubleClicked.connect(self._activate_topic_row)
+        self.topic_table.itemSelectionChanged.connect(self._refresh_transform_selection)
+        tl.addWidget(self.topic_table)
         lay.addWidget(tg)
 
         ig = QGroupBox("ℹ️ INFO日志")
@@ -309,6 +389,14 @@ class MainWindow(QMainWindow):
 
         tg = QGroupBox("📡 点云话题选择")
         tl = QVBoxLayout(tg)
+        source_line = QHBoxLayout()
+        source_line.addWidget(QLabel("建图数据源:"))
+        self.combo_map_variant = QComboBox()
+        self.combo_map_variant.addItem("优先使用已转换数据", "auto")
+        self.combo_map_variant.addItem("原始CSV", "raw")
+        self.combo_map_variant.addItem("转换CSV", "transformed")
+        source_line.addWidget(self.combo_map_variant)
+        tl.addLayout(source_line)
         self.map_btn_container = QWidget()
         self.map_btn_layout = QVBoxLayout(self.map_btn_container)
         self.map_btn_layout.setContentsMargins(0, 0, 0, 0)
@@ -452,6 +540,93 @@ class MainWindow(QMainWindow):
         scroll.setWidget(content)
         return scroll
 
+    def _make_transform_spin(self, minimum=-100000.0, maximum=100000.0):
+        spin = QDoubleSpinBox()
+        spin.setRange(minimum, maximum)
+        spin.setDecimals(4)
+        spin.setSingleStep(0.1)
+        return spin
+
+    def _create_coordinate_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        controls = QGroupBox("坐标转换任务")
+        form = QFormLayout(controls)
+        self.combo_target_frame = QComboBox()
+        self.combo_target_frame.setEditable(True)
+        self.combo_target_frame.setToolTip("所有选中点云将转换到该坐标系")
+        form.addRow("目标坐标系:", self.combo_target_frame)
+        self.lbl_transform_selection = QLabel("请在左侧话题表中选择一个或多个PointCloud2话题")
+        self.lbl_transform_selection.setWordWrap(True)
+        form.addRow("点云话题:", self.lbl_transform_selection)
+        button_line = QHBoxLayout()
+        self.btn_validate_tf = QPushButton("验证关系")
+        self.btn_validate_tf.setEnabled(False)
+        self.btn_validate_tf.clicked.connect(self.validate_transform_setup)
+        self.btn_run_transform = QPushButton("执行转换")
+        self.btn_run_transform.setEnabled(False)
+        self.btn_run_transform.clicked.connect(self.run_pointcloud_transform)
+        self.btn_cancel_transform = QPushButton("取消")
+        self.btn_cancel_transform.setEnabled(False)
+        self.btn_cancel_transform.clicked.connect(self.cancel_pointcloud_transform)
+        button_line.addWidget(self.btn_validate_tf)
+        button_line.addWidget(self.btn_run_transform)
+        button_line.addWidget(self.btn_cancel_transform)
+        form.addRow(button_line)
+        layout.addWidget(controls)
+
+        split = QSplitter(Qt.Vertical)
+        tf_box = QGroupBox("TF关系")
+        tf_layout = QVBoxLayout(tf_box)
+        self.table_tf = QTableWidget(0, 4)
+        self.table_tf.setHorizontalHeaderLabels(["子坐标系", "父坐标系", "类型", "样本数"])
+        self.table_tf.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table_tf.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tf_layout.addWidget(self.table_tf)
+        split.addWidget(tf_box)
+
+        rule_box = QGroupBox("手动转换规则（角度单位：度）")
+        rule_layout = QVBoxLayout(rule_box)
+        editor = QHBoxLayout()
+        self.combo_rule_topic = QComboBox(); editor.addWidget(self.combo_rule_topic, 2)
+        self.combo_rule_topic.currentIndexChanged.connect(self._sync_rule_source)
+        self.combo_rule_source = QComboBox(); self.combo_rule_source.setEditable(True); editor.addWidget(self.combo_rule_source, 1)
+        self.combo_rule_mode = QComboBox()
+        self.combo_rule_mode.addItem("覆盖TF", "override")
+        self.combo_rule_mode.addItem("TF后追加", "append")
+        editor.addWidget(self.combo_rule_mode)
+        self.rule_spins = [self._make_transform_spin() for _ in range(6)]
+        for label, spin in zip(("X", "Y", "Z", "R", "P", "Y"), self.rule_spins):
+            spin.setPrefix(label + ":")
+            spin.setMaximumWidth(105)
+            editor.addWidget(spin)
+        add_rule = QPushButton("添加/更新")
+        add_rule.clicked.connect(self.add_transform_rule)
+        editor.addWidget(add_rule)
+        rule_layout.addLayout(editor)
+        self.table_rules = QTableWidget(0, 11)
+        self.table_rules.setHorizontalHeaderLabels(
+            ["启用", "话题", "源帧", "目标帧", "X", "Y", "Z", "Roll", "Pitch", "Yaw", "模式"])
+        self.table_rules.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table_rules.setSelectionBehavior(QAbstractItemView.SelectRows)
+        rule_layout.addWidget(self.table_rules)
+        remove_rule = QPushButton("删除选中规则")
+        remove_rule.clicked.connect(self.remove_transform_rule)
+        rule_layout.addWidget(remove_rule)
+        split.addWidget(rule_box)
+        layout.addWidget(split)
+
+        self.transform_progress = QProgressBar()
+        self.transform_progress.setVisible(False)
+        layout.addWidget(self.transform_progress)
+        self.text_transform_diag = QTextEdit()
+        self.text_transform_diag.setReadOnly(True)
+        self.text_transform_diag.setMaximumHeight(130)
+        self.text_transform_diag.setPlaceholderText("验证和转换诊断信息")
+        layout.addWidget(self.text_transform_diag)
+        return page
+
     # ==================== Right Panel ====================
 
     def _create_right_panel(self) -> QWidget:
@@ -464,6 +639,9 @@ class MainWindow(QMainWindow):
         self.text_info.setFont(QFont("Consolas", 9))
         il.addWidget(self.text_info)
         self.tab_widget.addTab(it, "📝 信息")
+
+        self.tab_coordinate = self._create_coordinate_tab()
+        self.tab_widget.addTab(self.tab_coordinate, "坐标转换")
 
         self.plot_tab = QWidget()
         self.plot_tab_lay = QVBoxLayout(self.plot_tab)
@@ -535,11 +713,83 @@ class MainWindow(QMainWindow):
         self.text_console.moveCursor(QTextCursor.End)
 
     def closeEvent(self, event):
+        for worker in (self._thread, self._transform_thread):
+            if worker is not None and worker.isRunning():
+                worker.requestInterruption()
+                worker.wait(3000)
         sys.stdout = self._orig_out
         sys.stderr = self._orig_err
         super().closeEvent(event)
 
     # ==================== Menu & Status ====================
+
+    def _create_app_toolbar(self):
+        toolbar = QToolBar("数据工具", self)
+        toolbar.setMovable(False)
+        toolbar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.addToolBar(Qt.TopToolBarArea, toolbar)
+        actions = [
+            ("打开Bag", QStyle.SP_DialogOpenButton, self.open_bag_file),
+            ("缓存目录", QStyle.SP_DirIcon, self.choose_cache_directory),
+            ("打开缓存", QStyle.SP_DirOpenIcon, self.open_cache_directory),
+            ("清理缓存", QStyle.SP_TrashIcon, self.clear_current_cache),
+            ("取消任务", QStyle.SP_BrowserStop, self.cancel_active_task),
+        ]
+        for label, icon_type, slot in actions:
+            action = QAction(self.style().standardIcon(icon_type), label, self)
+            action.triggered.connect(slot)
+            toolbar.addAction(action)
+        toolbar.addSeparator()
+        self.action_force_cache = QAction("强制重建CSV", self)
+        self.action_force_cache.setCheckable(True)
+        self.action_force_cache.setToolTip("下次打开Bag时忽略已有指纹缓存")
+        toolbar.addAction(self.action_force_cache)
+
+    def choose_cache_directory(self):
+        start = self.custom_cache_dir or str(Path.home())
+        directory = QFileDialog.getExistingDirectory(self, "选择CSV缓存根目录", start)
+        if directory:
+            self.custom_cache_dir = directory
+            self.settings.setValue("cache_dir", directory)
+            self.statusBar().showMessage(f"缓存根目录: {directory}")
+
+    def open_cache_directory(self):
+        if not self.parser:
+            QMessageBox.information(self, "缓存目录", "请先加载Bag文件。", QMessageBox.Ok)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(self.parser.cache_dir))
+
+    def clear_current_cache(self):
+        if not self.parser:
+            QMessageBox.information(self, "缓存清理", "当前没有已加载的缓存。", QMessageBox.Ok)
+            return
+        answer = QMessageBox.question(
+            self, "清理缓存", "删除当前Bag的原始和转换CSV缓存？\nBag文件不会被修改。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            self.parser.store.clear()
+            self.parser = None
+            self.topic_table.setRowCount(0)
+            self.text_info.clear()
+            self.statusBar().showMessage("当前CSV缓存已清理")
+
+    def cancel_active_task(self):
+        cancelled = False
+        for worker in (self._thread, self._transform_thread):
+            if worker is not None and worker.isRunning():
+                worker.requestInterruption()
+                cancelled = True
+        if cancelled:
+            self.statusBar().showMessage("正在取消任务...")
+
+    def _on_worker_progress(self, message, current, total):
+        self.statusBar().showMessage(message)
+        self.progress_bar.setVisible(True)
+        if total > 0:
+            self.progress_bar.setRange(0, total)
+            self.progress_bar.setValue(current)
+        else:
+            self.progress_bar.setRange(0, 0)
 
     def _create_menu_bar(self):
         mb = self.menuBar()
@@ -674,7 +924,7 @@ class MainWindow(QMainWindow):
         """管道参数变更时实时刷新已显示的图表"""
         if self._pipe_upper_data is None and self._pipe_lower_data is None:
             return
-        if self.plot_canvas is not None and self.tab_widget.currentIndex() == 1:
+        if self.plot_canvas is not None and self.tab_widget.currentIndex() == 2:
             self.plot_position()
 
     def select_map_topic(self, topic_name):
@@ -682,19 +932,202 @@ class MainWindow(QMainWindow):
             return
         info = self.parser.topics_info.get(topic_name)
         if info and 'PointCloud2' in info.msg_type:
+            self._pc2_topic = topic_name
+            self.lbl_gt_pos.setText(f"点云CSV已选择: {info.csv_row_count} 点")
+            self.statusBar().showMessage(
+                f"已选择 '{topic_name}'，建图时将按需从CSV读取 {info.csv_row_count} 个点")
+
+    # ==================== Coordinate Transform ====================
+
+    def _selected_pointcloud_topics(self):
+        if not self.parser:
+            return []
+        topics = []
+        for index in self.topic_table.selectionModel().selectedRows(0):
+            item = self.topic_table.item(index.row(), 0)
+            topic = item.data(Qt.UserRole) if item else None
+            info = self.parser.topics_info.get(topic) if topic else None
+            if info and "PointCloud2" in info.msg_type:
+                topics.append(topic)
+        return sorted(set(topics))
+
+    def _refresh_transform_selection(self):
+        topics = self._selected_pointcloud_topics()
+        self.lbl_transform_selection.setText(
+            ", ".join(topics) if topics else "请在左侧话题表中选择一个或多个PointCloud2话题")
+
+    def _refresh_coordinate_data(self):
+        if not self.parser:
+            return
+        point_topics = [name for name, info in sorted(self.parser.topics_info.items())
+                        if "PointCloud2" in info.msg_type]
+        self.btn_validate_tf.setEnabled(bool(point_topics))
+        self.btn_run_transform.setEnabled(bool(point_topics))
+        self.combo_rule_topic.blockSignals(True)
+        self.combo_rule_topic.clear()
+        self.combo_rule_topic.addItems(point_topics)
+        self.combo_rule_topic.blockSignals(False)
+        frames = set()
+        for info in self.parser.topics_info.values():
+            frames.update(info.frame_ids)
+        self.table_tf.setRowCount(0)
+        try:
+            graph = TransformGraph.from_store(self.parser.store)
+            frames.update(graph.frames)
+            for row, (child, parent, is_static, count) in enumerate(graph.relationships):
+                self.table_tf.insertRow(row)
+                for column, value in enumerate(
+                    (child, parent, "静态" if is_static else "动态", str(count))):
+                    self.table_tf.setItem(row, column, QTableWidgetItem(value))
+            self.text_transform_diag.setPlainText(
+                f"TF关系验证通过：{len(graph.relationships)} 条边，{len(graph.frames)} 个坐标系。")
+        except Exception as exc:
+            self.text_transform_diag.setPlainText(f"TF关系不可用：{exc}\n可使用手动覆盖规则。")
+        current = self.combo_target_frame.currentText()
+        self.combo_target_frame.clear()
+        self.combo_target_frame.addItems(sorted(frame for frame in frames if frame))
+        if current:
+            self.combo_target_frame.setCurrentText(current)
+        self.combo_rule_source.clear()
+        self.combo_rule_source.addItems(sorted(frame for frame in frames if frame))
+        self._sync_rule_source()
+        self._refresh_transform_selection()
+
+    def _sync_rule_source(self):
+        if not self.parser:
+            return
+        topic = self.combo_rule_topic.currentText()
+        info = self.parser.topics_info.get(topic)
+        if info and info.frame_ids:
+            self.combo_rule_source.setCurrentText(info.frame_ids[0])
+
+    def add_transform_rule(self):
+        topic = self.combo_rule_topic.currentText().strip()
+        source = self.combo_rule_source.currentText().strip()
+        target = self.combo_target_frame.currentText().strip()
+        if not topic or not source or not target:
+            QMessageBox.warning(self, "规则不完整", "请选择话题并填写源、目标坐标系。", QMessageBox.Ok)
+            return
+        existing = None
+        for row in range(self.table_rules.rowCount()):
+            if self.table_rules.item(row, 1).text() == topic:
+                existing = row
+                break
+        row = existing if existing is not None else self.table_rules.rowCount()
+        if existing is None:
+            self.table_rules.insertRow(row)
+        enabled = QTableWidgetItem("是")
+        enabled.setFlags(enabled.flags() | Qt.ItemIsUserCheckable)
+        enabled.setCheckState(Qt.Checked)
+        self.table_rules.setItem(row, 0, enabled)
+        values = [topic, source, target] + [f"{spin.value():.6g}" for spin in self.rule_spins] + [
+            self.combo_rule_mode.currentData()]
+        for column, value in enumerate(values, start=1):
+            self.table_rules.setItem(row, column, QTableWidgetItem(value))
+
+    def remove_transform_rule(self):
+        rows = sorted({index.row() for index in self.table_rules.selectedIndexes()}, reverse=True)
+        for row in rows:
+            self.table_rules.removeRow(row)
+
+    def _manual_rules(self):
+        rules = []
+        for row in range(self.table_rules.rowCount()):
             try:
-                pc2 = self.parser.extract_pointcloud2_data(topic_name)
-                if pc2 is not None and len(pc2) > 0:
-                    self._pc2_points = pc2
-                    self._pc2_topic = topic_name
-                    self.lbl_gt_pos.setText(f"点云已就绪: {len(pc2)} 点")
-                    self.statusBar().showMessage(f"已从 '{topic_name}' 提取 {len(pc2)} 个点云数据")
-                    QMessageBox.information(self, "点云提取成功",
-                        f"从话题 '{topic_name}' 提取了 {len(pc2)} 个点。", QMessageBox.Ok)
-                else:
-                    QMessageBox.warning(self, "提取失败", f"无法从 '{topic_name}' 提取点云数据。", QMessageBox.Ok)
-            except Exception as e:
-                QMessageBox.critical(self, "错误", f"提取点云时出错:\n{str(e)}", QMessageBox.Ok)
+                values = [self.table_rules.item(row, column).text() for column in range(1, 11)]
+                rules.append(ManualTransformRule(
+                    topic=values[0], source_frame=values[1], target_frame=values[2],
+                    tx=float(values[3]), ty=float(values[4]), tz=float(values[5]),
+                    roll=float(values[6]), pitch=float(values[7]), yaw=float(values[8]),
+                    mode=values[9],
+                    enabled=self.table_rules.item(row, 0).checkState() == Qt.Checked,
+                ))
+            except (AttributeError, ValueError) as exc:
+                raise ValueError(f"第 {row + 1} 条手动规则无效: {exc}")
+        return rules
+
+    def validate_transform_setup(self):
+        if not self.parser:
+            QMessageBox.warning(self, "无数据", "请先加载Bag文件。", QMessageBox.Ok)
+            return
+        topics = self._selected_pointcloud_topics()
+        target = self.combo_target_frame.currentText().strip()
+        if not topics or not target:
+            QMessageBox.warning(self, "配置不完整", "请选择点云话题和目标坐标系。", QMessageBox.Ok)
+            return
+        try:
+            graph = TransformGraph.from_store(self.parser.store)
+            rules = {rule.topic: rule for rule in self._manual_rules() if rule.enabled}
+            checked = 0
+            for topic in topics:
+                rule = rules.get(topic)
+                for chunk in self.parser.iter_topic_chunks(
+                    topic, chunk_size=50000, usecols=["header_timestamp", "frame_id"]):
+                    for timestamp, source in chunk.drop_duplicates().itertuples(index=False):
+                        if rule and rule.mode == "override":
+                            if source != rule.source_frame or target != rule.target_frame:
+                                raise ValueError(f"{topic}: 手动覆盖规则与CSV坐标系不匹配")
+                        else:
+                            graph.resolve(str(source), target, float(timestamp))
+                        checked += 1
+            self.text_transform_diag.setPlainText(
+                f"验证通过：{len(topics)} 个话题，{checked} 个时间/坐标系组合均可转换到 {target}。")
+        except Exception as exc:
+            self.text_transform_diag.setPlainText(f"验证失败：{exc}")
+            QMessageBox.critical(self, "坐标关系错误", str(exc), QMessageBox.Ok)
+
+    def run_pointcloud_transform(self):
+        if not self.parser:
+            return
+        topics = self._selected_pointcloud_topics()
+        target = self.combo_target_frame.currentText().strip()
+        if not topics or not target:
+            QMessageBox.warning(self, "配置不完整", "请选择点云话题和目标坐标系。", QMessageBox.Ok)
+            return
+        try:
+            rules = self._manual_rules()
+        except ValueError as exc:
+            QMessageBox.critical(self, "规则错误", str(exc), QMessageBox.Ok)
+            return
+        self._transform_thread = PointCloudTransformThread(self.parser, topics, target, rules)
+        self._transform_thread.progress_update.connect(self._on_transform_progress)
+        self._transform_thread.transform_finished.connect(self._on_transform_finished)
+        self._transform_thread.error_occurred.connect(self._on_transform_error)
+        self.btn_run_transform.setEnabled(False)
+        self.btn_cancel_transform.setEnabled(True)
+        self.transform_progress.setVisible(True)
+        self.transform_progress.setRange(0, len(topics))
+        self._transform_thread.start()
+
+    def _on_transform_progress(self, message, current, total):
+        self.transform_progress.setRange(0, max(1, total))
+        self.transform_progress.setValue(current)
+        self.text_transform_diag.setPlainText(message)
+        self.statusBar().showMessage(message)
+
+    def _on_transform_finished(self, outputs):
+        self.btn_run_transform.setEnabled(True)
+        self.btn_cancel_transform.setEnabled(False)
+        self.transform_progress.setVisible(False)
+        self.combo_map_variant.setCurrentIndex(0)
+        self.text_transform_diag.setPlainText("转换完成：\n" + "\n".join(outputs))
+        for row in range(self.topic_table.rowCount()):
+            topic = self.topic_table.item(row, 0).data(Qt.UserRole)
+            if self.parser.store.manifest["topics"][topic].get("transformed_csv"):
+                self.topic_table.setItem(row, 5, QTableWidgetItem("就绪"))
+        QMessageBox.information(self, "转换完成", f"已生成 {len(outputs)} 个转换CSV。", QMessageBox.Ok)
+
+    def _on_transform_error(self, message):
+        self.btn_run_transform.setEnabled(True)
+        self.btn_cancel_transform.setEnabled(False)
+        self.transform_progress.setVisible(False)
+        self.text_transform_diag.setPlainText("转换失败：" + message)
+        QMessageBox.critical(self, "转换失败", message, QMessageBox.Ok)
+
+    def cancel_pointcloud_transform(self):
+        if self._transform_thread and self._transform_thread.isRunning():
+            self._transform_thread.requestInterruption()
+            self.text_transform_diag.setPlainText("正在取消转换...")
 
     # ==================== Data Clearing ====================
 
@@ -766,9 +1199,12 @@ class MainWindow(QMainWindow):
         self._actual_traj_xy = None; self._expected_traj_xy = None
         self.lbl_file.setText(f"正在加载:\n{path}")
         self.progress_bar.setVisible(True); self.progress_bar.setRange(0, 0)
-        self._thread = BagLoadingThread(path)
+        self._thread = BagLoadingThread(
+            path, cache_dir=self.custom_cache_dir or None,
+            force_rebuild=self.action_force_cache.isChecked())
         self._thread.loading_finished.connect(self._on_loaded)
         self._thread.error_occurred.connect(self._on_error)
+        self._thread.progress_update.connect(self._on_worker_progress)
         self._thread.start()
 
     def _on_loaded(self, parser):
@@ -776,21 +1212,77 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         self.lbl_file.setText(f"已加载:\n{parser.bag_file_path}")
         self.statusBar().showMessage(f"加载完成 - {len(parser.topics_info)} 个话题")
-        self.list_topics.clear()
-        for name, info in sorted(parser.topics_info.items()):
-            self.list_topics.addItem(f"{name}\n  ({info.msg_type}, {info.message_count}条)")
-            self.list_topics.item(self.list_topics.count()-1).setData(Qt.UserRole, name)
-        self._rebuild_topic_buttons()
+        self.topic_table.setRowCount(0)
+        for row, (name, info) in enumerate(sorted(parser.topics_info.items())):
+            self.topic_table.insertRow(row)
+            transformed = bool(parser.store.manifest["topics"][name].get("transformed_csv"))
+            values = [
+                name, info.msg_type, str(info.message_count),
+                ", ".join(info.frame_ids) or "-", info.cache_state,
+                "就绪" if transformed else "-",
+            ]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setData(Qt.UserRole, name)
+                self.topic_table.setItem(row, column, item)
+        self._set_topic_selection_hints()
         self._populate_pipe_combos()
         self.text_info.setText(parser.get_statistics_report())
         self._update_time_range()
+        self._refresh_coordinate_data()
+        self.action_force_cache.setChecked(False)
         QMessageBox.information(self, "加载成功",
-            f"发现 {len(parser.topics_info)} 个话题\n旧数据已清除。", QMessageBox.Ok)
+            f"发现 {len(parser.topics_info)} 个话题\n"
+            f"CSV缓存: {'已复用' if parser.cache_reused else '已生成'}\n"
+            f"{parser.cache_dir}", QMessageBox.Ok)
 
     def _on_error(self, msg):
         self.progress_bar.setVisible(False)
         self.lbl_file.setText("加载失败")
         QMessageBox.critical(self, "加载错误", msg, QMessageBox.Ok)
+
+    def _set_topic_selection_hints(self):
+        for layout, text in (
+            (self.pose_btn_layout, "在“加载数据”话题表中双击位姿话题"),
+            (self.map_btn_layout, "在“加载数据”话题表中双击点云话题"),
+        ):
+            while layout.count():
+                item = layout.takeAt(0)
+                if item.widget():
+                    item.widget().deleteLater()
+            label = QLabel(text)
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignCenter)
+            label.setStyleSheet("color:#666;padding:8px")
+            layout.addWidget(label)
+
+    def _filter_topic_table(self, text):
+        query = text.strip().lower()
+        for row in range(self.topic_table.rowCount()):
+            values = [self.topic_table.item(row, col).text().lower()
+                      for col in range(self.topic_table.columnCount())
+                      if self.topic_table.item(row, col)]
+            self.topic_table.setRowHidden(row, bool(query and not any(query in value for value in values)))
+
+    def _activate_topic_row(self, index):
+        item = self.topic_table.item(index.row(), 0)
+        if not item or not self.parser:
+            return
+        topic = item.data(Qt.UserRole)
+        info = self.parser.topics_info.get(topic)
+        if not info:
+            return
+        if "PointCloud2" in info.msg_type:
+            self.select_map_topic(topic)
+            self.left_tabs.setCurrentIndex(2)
+        elif self.parser.store.manifest["topics"][topic].get("schema") == "pose":
+            self.select_topic(topic)
+            self.left_tabs.setCurrentIndex(1)
+        else:
+            self.text_info.setText(
+                f"话题: {topic}\n类型: {info.msg_type}\nCSV: {info.csv_path}\n"
+                f"消息数: {info.message_count}\nCSV行数: {info.csv_row_count}")
+            self.tab_widget.setCurrentIndex(0)
 
     # ==================== Topic Selection ====================
 
@@ -847,7 +1339,7 @@ class MainWindow(QMainWindow):
                 self.visualizer.add_pose_data(tn, fp, 'filtered')
             self.text_filter.setText(f"滤波器: {name}\n已应用到所有话题。")
             self._show_filter_chart()
-            self.tab_widget.setCurrentIndex(5)
+            self.tab_widget.setCurrentIndex(6)
             QMessageBox.information(self, "滤波完成", f"已应用 {name} 滤波器。", QMessageBox.Ok)
         except Exception as e:
             QMessageBox.critical(self, "滤波错误", str(e), QMessageBox.Ok)
@@ -893,7 +1385,7 @@ class MainWindow(QMainWindow):
         tb = NavigationToolbar(c, self); tb.setMaximumHeight(35)
         self.plot_tab_lay.insertWidget(0, tb); self.plot_tab_lay.insertWidget(1, c)
         self.plot_canvas = c; self._plot_toolbar = tb
-        self.tab_widget.setCurrentIndex(1)
+        self.tab_widget.setCurrentIndex(2)
         self.statusBar().showMessage(f"图表已生成: {title}")
 
     def _get_display_mode(self):
@@ -1027,7 +1519,7 @@ class MainWindow(QMainWindow):
             tb = NavigationToolbar(cv, self); tb.setMaximumHeight(35)
             self.tab_3d_lay.insertWidget(0, tb); self.tab_3d_lay.insertWidget(1, cv)
             self.canvas_3d = cv; self._toolbar_3d = tb
-            self.tab_widget.setCurrentIndex(2)
+            self.tab_widget.setCurrentIndex(3)
         except Exception as e:
             import traceback; traceback.print_exc()
             QMessageBox.critical(self, "错误", str(e), QMessageBox.Ok)
@@ -1093,31 +1585,64 @@ class MainWindow(QMainWindow):
             render_quality=qm.get(self.combo_rqual.currentIndex(),'medium'))
 
     def _get_point_cloud(self) -> Optional[np.ndarray]:
-        if hasattr(self, '_pc2_points') and self._pc2_points is not None and len(self._pc2_points) > 0:
-            return self._pc2_points
         if self.parser is not None:
-            for tn, info in self.parser.topics_info.items():
+            ordered = list(self.parser.topics_info.items())
+            selected = getattr(self, '_pc2_topic', None)
+            if selected in self.parser.topics_info:
+                ordered.sort(key=lambda item: item[0] != selected)
+            for tn, info in ordered:
                 if 'PointCloud2' in info.msg_type:
                     try:
-                        pc2 = self.parser.extract_pointcloud2_data(tn)
+                        variant = self._pointcloud_variant(tn)
+                        pc2 = self.parser.extract_pointcloud2_data(tn, variant)
                         if pc2 is not None and len(pc2) > 0:
-                            self._pc2_points = pc2; self._pc2_topic = tn
+                            self._pc2_topic = tn
                             return pc2
-                    except Exception: pass
+                    except Exception as exc:
+                        print(f"[WARN] 无法读取点云 {tn}: {exc}")
         if not self.current_pose_data: return None
         pts = []
         for tn, pd in self.current_pose_data.items():
             if len(pd.x) > 0: pts.append(np.column_stack([pd.x, pd.y, pd.z]))
-        return np.vstack(pts) if pts else None
+        return np.concatenate(pts, axis=0) if pts else None
+
+    def _pointcloud_variant(self, topic_name):
+        mode = self.combo_map_variant.currentData()
+        transformed = self.parser.store.manifest["topics"][topic_name].get("transformed_csv")
+        if mode == "transformed":
+            if not transformed:
+                raise FileNotFoundError(f"话题 '{topic_name}' 尚未生成转换CSV")
+            return "transformed"
+        if mode == "auto" and transformed:
+            return "transformed"
+        return "raw"
+
+    def _pointcloud_chunk_factory(self):
+        if not self.parser:
+            return None
+        topic = getattr(self, '_pc2_topic', None)
+        if topic not in self.parser.topics_info or 'PointCloud2' not in self.parser.topics_info[topic].msg_type:
+            topic = next((name for name, info in self.parser.topics_info.items()
+                          if 'PointCloud2' in info.msg_type), None)
+        if topic is None:
+            return None
+        variant = self._pointcloud_variant(topic)
+        self._pc2_topic = topic
+        return lambda: self.parser.iter_pointcloud_arrays(topic, variant, chunk_size=50000)
 
     def build_octree(self):
-        pts = self._get_point_cloud()
-        if pts is None or len(pts) == 0:
+        chunk_factory = self._pointcloud_chunk_factory()
+        pts = None if chunk_factory else self._get_point_cloud()
+        if chunk_factory is None and (pts is None or len(pts) == 0):
             QMessageBox.warning(self, "无数据",
                 "请先加载bag文件并提取数据！\n\n支持: PointCloud2话题 / 位姿话题", QMessageBox.Ok); return
         config = self._get_octree_config()
         try:
-            self.octree_map = OctreeMap(config); self.octree_map.build(pts)
+            self.octree_map = OctreeMap(config)
+            if chunk_factory:
+                self.octree_map.build_from_chunks(chunk_factory)
+            else:
+                self.octree_map.build(pts)
             self.octree_visualizer = OctreeVisualizer(self.octree_map)
             self._clear_canvas(self.tab_oct_lay, 'canvas_octree', '_toolbar_octree', self.lbl_oct_ph)
             self.lbl_oct_ph.hide()
@@ -1126,7 +1651,7 @@ class MainWindow(QMainWindow):
             tb = NavigationToolbar(cv, self); tb.setMaximumHeight(35)
             self.tab_oct_lay.insertWidget(0, tb); self.tab_oct_lay.insertWidget(1, cv)
             self.canvas_octree = cv; self._toolbar_octree = tb
-            self.tab_widget.setCurrentIndex(3)
+            self.tab_widget.setCurrentIndex(4)
             stats = self.octree_map.get_statistics()
             QMessageBox.information(self, "构建完成",
                 f"叶节点: {stats.get('total_leaves',0)}\n耗时: {stats.get('build_time',0):.3f}s", QMessageBox.Ok)
@@ -1350,8 +1875,9 @@ class MainWindow(QMainWindow):
         self.chk_traj_expected.setChecked(settings.value("show_expected", True, type=bool))
 
     def build_global_ogm(self):
-        pts = self._get_point_cloud()
-        if pts is None or len(pts) == 0:
+        chunk_factory = self._pointcloud_chunk_factory()
+        pts = None if chunk_factory else self._get_point_cloud()
+        if chunk_factory is None and (pts is None or len(pts) == 0):
             QMessageBox.warning(self, "无数据", "请先提取点云数据！", QMessageBox.Ok); return
         config = self._get_ogm_config()
         sensor_pos = None
@@ -1360,7 +1886,10 @@ class MainWindow(QMainWindow):
             sensor_pos = center.reshape(1, -1)
         try:
             self.global_ogm = OccupancyGridMap(config)
-            self.global_ogm.build(pts, sensor_positions=sensor_pos)
+            if chunk_factory:
+                self.global_ogm.build_from_chunks(chunk_factory, sensor_positions=sensor_pos)
+            else:
+                self.global_ogm.build(pts, sensor_positions=sensor_pos)
             overlay = self._build_trajectory_overlay()
             if self.local_ogm is not None and self.local_ogm.grid is not None:
                 self._show_ogm_dual(overlay)
@@ -1385,11 +1914,16 @@ class MainWindow(QMainWindow):
                 self.local_ogm.extract_local_from_global(
                     self.global_ogm, center, local_range=config.local_range)
             else:
-                pts = self._get_point_cloud()
-                if pts is None or len(pts) == 0:
+                chunk_factory = self._pointcloud_chunk_factory()
+                pts = None if chunk_factory else self._get_point_cloud()
+                if chunk_factory is None and (pts is None or len(pts) == 0):
                     QMessageBox.warning(self, "无数据",
                         "请先生成全局占据网格图，或提取点云数据！", QMessageBox.Ok); return
-                self.local_ogm.build_local(pts, center, sensor_position=center)
+                if chunk_factory:
+                    self.local_ogm.build_local_from_chunks(
+                        chunk_factory, center, sensor_position=center)
+                else:
+                    self.local_ogm.build_local(pts, center, sensor_position=center)
             overlay = self._build_trajectory_overlay()
             if self.global_ogm is not None and self.global_ogm.grid is not None:
                 self._show_ogm_dual(overlay)
@@ -1415,7 +1949,7 @@ class MainWindow(QMainWindow):
         tb = NavigationToolbar(cv, self); tb.setMaximumHeight(35)
         self.tab_ogm_lay.insertWidget(0, tb); self.tab_ogm_lay.insertWidget(1, cv)
         self.canvas_ogm = cv; self._toolbar_ogm = tb
-        self.tab_widget.setCurrentIndex(4)
+        self.tab_widget.setCurrentIndex(5)
         stats = ogm.get_statistics()
         self.statusBar().showMessage(
             f"占据网格图已生成 | 占据: {stats.get('occupancy_rate',0):.1f}% | 空闲: {stats.get('free_rate',0):.1f}%")
@@ -1432,7 +1966,7 @@ class MainWindow(QMainWindow):
         tb = NavigationToolbar(cv, self); tb.setMaximumHeight(35)
         self.tab_ogm_lay.insertWidget(0, tb); self.tab_ogm_lay.insertWidget(1, cv)
         self.canvas_ogm = cv; self._toolbar_ogm = tb
-        self.tab_widget.setCurrentIndex(4)
+        self.tab_widget.setCurrentIndex(5)
         g_stats = self.global_ogm.get_statistics()
         l_stats = self.local_ogm.get_statistics()
         self.statusBar().showMessage(
@@ -1457,11 +1991,13 @@ class MainWindow(QMainWindow):
 
     def show_about(self):
         QMessageBox.about(self, "关于",
-            "<h2>ROS Bag数据分析与可视化系统</h2>"
-            "<p>版本: 3.5.0</p>"
+            "<h2>ROS Data Tools</h2>"
+            "<p>版本: 4.0.0</p>"
             "<ul>"
+            "<li>单次流式解析与按话题CSV缓存</li>"
+            "<li>TF/TF Static与手动三维点云坐标转换</li>"
             "<li>位姿数据可视化（位置/姿态/2D/3D轨迹）</li>"
-            "<li>八叉树地图生成与可视化</li>"
+            "<li>磁盘分块八叉树与占据栅格建图</li>"
             "<li>全局/局部占据网格图</li>"
             "<li>PointCloud2点云数据支持</li>"
             "<li>7种滤波算法</li>"
@@ -1470,14 +2006,20 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    cli = argparse.ArgumentParser(description="ROS Data Tools 4.0")
+    cli.add_argument("-f", "--file", help="启动后加载指定的ROS1 bag文件")
+    args, qt_args = cli.parse_known_args()
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
-    app = QApplication(sys.argv)
+    app = QApplication([sys.argv[0], *qt_args])
     app.setStyle('Fusion')
-    app.setApplicationName("ROS Bag Analyzer")
-    app.setApplicationVersion("3.5.0")
+    app.setOrganizationName("ROSDataTools")
+    app.setApplicationName("ROSDataTools")
+    app.setApplicationVersion("4.0.0")
     window = MainWindow()
     window.show()
+    if args.file:
+        window.load_bag(args.file)
     sys.exit(app.exec_())
 
 

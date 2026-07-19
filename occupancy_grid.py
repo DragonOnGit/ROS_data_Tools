@@ -245,6 +245,95 @@ class OccupancyGridMap:
         print(f"   占据率: {stats['occupancy_rate']:.1f}%")
         print(f"   空闲率: {stats['free_rate']:.1f}%")
         print(f"   耗时: {self._build_time:.3f}s")
+
+    def build_from_chunks(self, chunk_factory, sensor_positions=None) -> None:
+        """Two-pass global grid construction from a repeatable XYZ chunk factory."""
+        start_time = time.time()
+        bounds_min = np.full(2, np.inf)
+        bounds_max = np.full(2, -np.inf)
+        self._total_count = 0
+        self._filtered_count = 0
+        ray_samples = []
+        for chunk in chunk_factory():
+            points = np.asarray(chunk)
+            self._total_count += len(points)
+            filtered = self._filter_points(points)
+            self._filtered_count += len(filtered)
+            if len(filtered):
+                xy = filtered[:, :2]
+                bounds_min = np.minimum(bounds_min, xy.min(axis=0))
+                bounds_max = np.maximum(bounds_max, xy.max(axis=0))
+                if sum(len(item) for item in ray_samples) < 5000:
+                    ray_samples.append(xy[:5000 - sum(len(item) for item in ray_samples)])
+        if self._filtered_count == 0:
+            raise ValueError("点云数据为空或过滤后无剩余点")
+        if sensor_positions is not None and len(sensor_positions):
+            sensors = np.asarray(sensor_positions)[:, :2]
+            bounds_min = np.minimum(bounds_min, sensors.min(axis=0))
+            bounds_max = np.maximum(bounds_max, sensors.max(axis=0))
+        margin = self.config.resolution * 2
+        self.origin = bounds_min - margin
+        extent = bounds_max + margin - self.origin
+        width, height = np.maximum(1, np.ceil(extent / self.config.resolution).astype(int))
+        counts = np.zeros((height, width), dtype=np.int32)
+        for chunk in chunk_factory():
+            filtered = self._filter_points(np.asarray(chunk))
+            if not len(filtered):
+                continue
+            indices = ((filtered[:, :2] - self.origin) / self.config.resolution).astype(int)
+            valid = ((indices[:, 0] >= 0) & (indices[:, 0] < width) &
+                     (indices[:, 1] >= 0) & (indices[:, 1] < height))
+            np.add.at(counts, (indices[valid, 1], indices[valid, 0]), 1)
+        occupied = counts >= self.config.occupancy_threshold
+        self.grid = np.full((height, width), self.config.unknown_value, dtype=np.int8)
+        self.grid[occupied] = self.config.occupied_value
+        if self.config.use_raycast and sensor_positions is not None and ray_samples:
+            sampled = np.concatenate(ray_samples, axis=0)
+            self._apply_raycast(sampled, np.asarray(sensor_positions), occupied,
+                                height, width, self.origin[0], self.origin[1])
+        else:
+            self.grid[(counts > 0) & (~occupied)] = self.config.free_value
+        self.grid_size = (height, width)
+        self._build_time = time.time() - start_time
+
+    def build_local_from_chunks(self, chunk_factory, center, sensor_position=None) -> None:
+        """Build a fixed-size local grid in one chunked pass."""
+        start_time = time.time()
+        center = np.asarray(center)
+        half = self.config.local_range / 2.0
+        self._local_center = center.copy()
+        self._local_range = self.config.local_range
+        self.origin = np.array([center[0] - half, center[1] - half])
+        width = height = int(np.ceil(self.config.local_range / self.config.resolution))
+        counts = np.zeros((height, width), dtype=np.int32)
+        self._total_count = 0
+        self._filtered_count = 0
+        ray_samples = []
+        for chunk in chunk_factory():
+            points = np.asarray(chunk)
+            self._total_count += len(points)
+            filtered = self._filter_points(points)
+            if not len(filtered):
+                continue
+            indices = ((filtered[:, :2] - self.origin) / self.config.resolution).astype(int)
+            valid = ((indices[:, 0] >= 0) & (indices[:, 0] < width) &
+                     (indices[:, 1] >= 0) & (indices[:, 1] < height))
+            indices = indices[valid]
+            self._filtered_count += len(indices)
+            np.add.at(counts, (indices[:, 1], indices[:, 0]), 1)
+            if sum(len(item) for item in ray_samples) < 5000:
+                local = filtered[valid, :2]
+                ray_samples.append(local[:5000 - sum(len(item) for item in ray_samples)])
+        occupied = counts >= self.config.occupancy_threshold
+        self.grid = np.full((height, width), self.config.unknown_value, dtype=np.int8)
+        self.grid[occupied] = self.config.occupied_value
+        if sensor_position is not None and ray_samples and self.config.use_raycast:
+            self._apply_raycast(np.concatenate(ray_samples), np.asarray(sensor_position).reshape(1, -1),
+                                occupied, height, width, self.origin[0], self.origin[1])
+        else:
+            self.grid[(counts > 0) & (~occupied)] = self.config.free_value
+        self.grid_size = (height, width)
+        self._build_time = time.time() - start_time
     
     def build_local(self, points: np.ndarray, center: np.ndarray,
                     timestamps: Optional[np.ndarray] = None,

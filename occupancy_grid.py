@@ -108,14 +108,15 @@ class TrajectoryOverlay:
     
     Attributes:
         actual_xy: 实际飞行轨迹坐标 (N, 2)
-        expected_xy: 期望轨迹坐标 (M, 2)
+        expected_xy: 参考轨迹坐标 (M, 2)（保留字段名以兼容旧调用方）
         show_actual: 是否显示实际轨迹
-        show_expected: 是否显示期望轨迹
+        show_expected: 是否显示参考轨迹
         show_all: 全局轨迹显示总开关
+        show_current_position: 是否显示无人机当前位置标记
         actual_color: 实际轨迹颜色
-        expected_color: 期望轨迹颜色
+        expected_color: 参考轨迹颜色
         actual_linewidth: 实际轨迹线宽
-        expected_linewidth: 期望轨迹线宽
+        expected_linewidth: 参考轨迹线宽
         arrow_interval: 方向箭头间隔（米）
         arrow_length: 方向箭头长度（像素），3倍线宽=6像素
     """
@@ -124,6 +125,7 @@ class TrajectoryOverlay:
     show_actual: bool = True
     show_expected: bool = True
     show_all: bool = True
+    show_current_position: bool = True
     actual_color: tuple = (0, 0, 1.0)
     expected_color: tuple = (1.0, 0, 0)
     actual_linewidth: float = 2.0
@@ -776,7 +778,9 @@ class OccupancyGridMap:
                        xytext=(5, 5), textcoords='offset points',
                        bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.8, edgecolor='#FF4444'))
         
-        if center is not None:
+        show_position = (
+            trajectory_overlay is None or trajectory_overlay.show_current_position)
+        if center is not None and show_position:
             ax.plot(center[0], center[1], 'r^', markersize=12,
                    markeredgecolor='darkred', markeredgewidth=1.5, zorder=15,
                    label='无人机位置')
@@ -787,7 +791,8 @@ class OccupancyGridMap:
         ax.set_xlim(extent[0], extent[1])
         ax.set_ylim(extent[2], extent[3])
         
-        if center is not None or (trajectory_overlay is not None and trajectory_overlay.show_all):
+        if ((center is not None and show_position) or
+                (trajectory_overlay is not None and trajectory_overlay.show_all)):
             handles, labels = ax.get_legend_handles_labels()
             if handles:
                 ax.legend(loc='upper right', fontsize=9)
@@ -838,7 +843,7 @@ class OccupancyGridMap:
             ax.plot(overlay.expected_xy[:, 0], overlay.expected_xy[:, 1], '--',
                    color=overlay.expected_color,
                    linewidth=overlay.expected_linewidth,
-                   label='期望轨迹', zorder=20, alpha=0.9,
+                   label='参考轨迹', zorder=20, alpha=0.9,
                    clip_on=True)
             
             if is_local:
@@ -887,14 +892,14 @@ class OccupancyGridMap:
     def _draw_direction_arrows(self, ax, vis_pts: np.ndarray,
                                overlay: 'TrajectoryOverlay',
                                extent: list) -> None:
-        """在期望轨迹上绘制方向指示箭头
+        """在参考轨迹上绘制方向指示箭头
         
         使用FancyArrowPatch绘制箭头，箭头长度从像素转换为数据坐标，
         确保在不同缩放级别下箭头大小一致。
         
         Args:
             ax: matplotlib坐标轴
-            vis_pts: 连续可见的期望轨迹点
+            vis_pts: 连续可见的参考轨迹点
             overlay: 轨迹叠加配置
             extent: 图像范围 [x_min, x_max, y_min, y_max]
         """
@@ -1047,7 +1052,9 @@ class OccupancyGridMap:
                            bbox=dict(boxstyle='round,pad=0.3', facecolor='white',
                                     alpha=0.8, edgecolor='#FF4444'))
             
-            if self._local_center is not None:
+            show_position = (
+                trajectory_overlay is None or trajectory_overlay.show_current_position)
+            if self._local_center is not None and show_position:
                 ax1.plot(self._local_center[0], self._local_center[1], 'r^',
                         markersize=12, markeredgecolor='darkred', markeredgewidth=1.5,
                         zorder=15, label='无人机位置')
@@ -1094,7 +1101,9 @@ class OccupancyGridMap:
             ax2.imshow(dg, cmap=cmap, norm=norm, origin='lower', extent=l_extent,
                       interpolation='nearest')
             
-            if self._local_center is not None:
+            show_position = (
+                trajectory_overlay is None or trajectory_overlay.show_current_position)
+            if self._local_center is not None and show_position:
                 ax2.plot(self._local_center[0], self._local_center[1], 'r^',
                         markersize=14, markeredgecolor='darkred', markeredgewidth=2,
                         zorder=15, label='无人机位置')

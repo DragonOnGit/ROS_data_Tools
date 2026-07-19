@@ -9,13 +9,13 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from bag_parser import BagParser, POINT_COLUMNS
+from bag_parser import BagParser, POINT_COLUMNS, PoseData
 from coordinate_transform import (
     ManualTransformRule, PointCloudTransformer, RigidTransform, TransformGraph,
 )
 from csv_topic_store import CsvTopicStore
 from octree_map import OctreeConfig, OctreeMap
-from occupancy_grid import OccupancyGridConfig, OccupancyGridMap
+from occupancy_grid import CoordinateTransformer, OccupancyGridConfig, OccupancyGridMap
 
 
 class TestCsvTopicStore(unittest.TestCase):
@@ -333,6 +333,21 @@ class TestOccupancyGridRendering(unittest.TestCase):
         self.assertEqual(image.norm(1), 1)
         self.assertEqual(image.norm(2), 2)
 
+    def test_current_position_switch_hides_single_and_dual_markers(self):
+        config = OccupancyGridConfig(resolution=1.0)
+        global_map = OccupancyGridMap(config)
+        local_map = OccupancyGridMap(config)
+        points = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]])
+        global_map.build(points)
+        local_map.build_local(points, np.array([0.0, 0.0]), sensor_position=np.array([0.0, 0.0]))
+        from occupancy_grid import TrajectoryOverlay
+        hidden = TrajectoryOverlay(show_current_position=False)
+        single = global_map.visualize(center=np.array([0.0, 0.0]), trajectory_overlay=hidden)
+        self.assertNotIn("无人机位置", [line.get_label() for line in single.axes[0].lines])
+        dual = local_map.visualize_dual(global_map, trajectory_overlay=hidden)
+        for axis in dual.axes[:2]:
+            self.assertNotIn("无人机位置", [line.get_label() for line in axis.lines])
+
 
 class TestMainWindowUi(unittest.TestCase):
     @classmethod
@@ -345,6 +360,12 @@ class TestMainWindowUi(unittest.TestCase):
         except ImportError as exc:
             raise unittest.SkipTest(str(exc))
         cls.app = QApplication.instance() or QApplication([])
+        from PyQt5.QtCore import QSettings
+        for settings in (QSettings("ROSDataTools", "ROSDataTools"),
+                         QSettings("ROSBagAnalyzer", "TrajectorySettings")):
+            for key in ("reference_source", "reference_topic", "reference_xml_path",
+                        "show_current_position", "show_local_grid"):
+                settings.remove(key)
         cls.window_class = MainWindow
 
     def test_v4_workflow_controls(self):
@@ -356,7 +377,47 @@ class TestMainWindowUi(unittest.TestCase):
             self.assertFalse(window.btn_validate_tf.isEnabled())
             self.assertFalse(window.btn_run_transform.isEnabled())
             self.assertEqual(window.combo_map_variant.count(), 3)
+            self.assertFalse(window.group_octree.isVisible())
+            self.assertFalse(window.tab_widget.isTabVisible(4))
+            self.assertTrue(window.chk_show_current_position.isChecked())
+            self.assertTrue(window.chk_show_local_grid.isChecked())
+            self.assertEqual(window.combo_reference_source.currentData(), "topic")
+            self.assertTrue(window.chk_traj_expected.text().startswith("参考轨迹"))
         finally:
+            window.close()
+
+    def test_xml_reference_is_full_and_uses_actual_alignment(self):
+        window = self.window_class()
+        directory = tempfile.TemporaryDirectory()
+        try:
+            xml = Path(directory.name) / "reference.xml"
+            xml.write_text(
+                '<trajectory><point x="1" y="2" z="0" qx="0" qy="0" qz="0" qw="1" />'
+                '<point x="3" y="4" z="0" qx="0" qy="0" qz="0" qw="1" /></trajectory>',
+                encoding="utf-8")
+            actual = PoseData(
+                timestamp=np.array([0.0, 1.0, 2.0]),
+                x=np.array([0.0, 1.0, 2.0]), y=np.array([0.0, 1.0, 2.0]),
+                z=np.zeros(3), roll=np.zeros(3), pitch=np.zeros(3), yaw=np.zeros(3),
+                quaternion_w=np.ones(3), quaternion_x=np.zeros(3),
+                quaternion_y=np.zeros(3), quaternion_z=np.zeros(3))
+            window.combo_local_traj_topic.addItem("/actual", "/actual")
+            window.combo_reference_source.setCurrentIndex(
+                window.combo_reference_source.findData("xml"))
+            window.reference_xml_path = str(xml)
+            window.edit_reference_xml.setText(str(xml))
+            window._load_reference_data()
+            window.current_pose_data["/actual"] = actual
+            window.spin_time_point.setValue(1.0)
+            window.coord_transformer = CoordinateTransformer(
+                flip_x=False, flip_y=False, offset_x=10.0, offset_y=-2.0)
+            overlay = window._build_trajectory_overlay()
+            self.assertEqual(len(overlay.expected_xy), 2)
+            np.testing.assert_allclose(overlay.expected_xy,
+                                       [[11.0, 0.0], [13.0, 2.0]])
+            self.assertEqual(len(overlay.actual_xy), 2)
+        finally:
+            directory.cleanup()
             window.close()
 
 

@@ -34,6 +34,7 @@ from octree_visualizer import OctreeVisualizer
 from occupancy_grid import OccupancyGridMap, OccupancyGridConfig, CoordinateTransformer, TrajectoryOverlay
 from coordinate_transform import (ManualTransformRule, PointCloudTransformer,
                                   TransformGraph)
+from trajectory_io import TrajectoryXmlError, load_reference_trajectory_xml
 
 import matplotlib
 matplotlib.use('Qt5Agg')
@@ -164,6 +165,8 @@ class MainWindow(QMainWindow):
         self.coord_transformer = CoordinateTransformer(flip_x=True, flip_y=True)
         self._actual_traj_xy = None
         self._expected_traj_xy = None
+        self._reference_xml_data = None
+        self.reference_xml_path = ""
         self._gt_time_range = (0.0, 0.0)
         self._gt_timestamps = None
         self._pipe_upper_data = None
@@ -447,6 +450,8 @@ class MainWindow(QMainWindow):
         ol.addRow(btn_oct)
         btn_oct2d = QPushButton("🗺️ 2D俯视投影"); btn_oct2d.clicked.connect(self.octree_2d); ol.addRow(btn_oct2d)
         btn_octst = QPushButton("📊 统计分析"); btn_octst.clicked.connect(self.octree_stats); ol.addRow(btn_octst)
+        self.group_octree = og
+        og.setVisible(False)
         lay.addWidget(og)
 
         gg = QGroupBox("🧱 占据网格图")
@@ -564,6 +569,29 @@ class MainWindow(QMainWindow):
 
         tg_ctrl = QGroupBox("✈️ 轨迹显示控制")
         tl_ctrl = QVBoxLayout(tg_ctrl)
+        reference_form = QFormLayout()
+        self.combo_reference_source = QComboBox()
+        self.combo_reference_source.addItem("指定话题", "topic")
+        self.combo_reference_source.addItem("XML文件", "xml")
+        self.combo_reference_source.currentIndexChanged.connect(self._on_reference_source_changed)
+        reference_form.addRow("参考轨迹来源:", self.combo_reference_source)
+        self.combo_reference_topic = QComboBox()
+        self.combo_reference_topic.currentIndexChanged.connect(self._on_reference_topic_changed)
+        reference_form.addRow("参考轨迹话题:", self.combo_reference_topic)
+        xml_line = QHBoxLayout()
+        self.edit_reference_xml = QLineEdit()
+        self.edit_reference_xml.setReadOnly(True)
+        self.edit_reference_xml.setPlaceholderText("未选择XML文件")
+        xml_line.addWidget(self.edit_reference_xml)
+        self.btn_reference_xml = QPushButton("选择...")
+        self.btn_reference_xml.clicked.connect(self._choose_reference_xml)
+        xml_line.addWidget(self.btn_reference_xml)
+        reference_form.addRow("参考轨迹XML:", xml_line)
+        self.lbl_reference_status = QLabel("参考轨迹尚未加载")
+        self.lbl_reference_status.setWordWrap(True)
+        self.lbl_reference_status.setStyleSheet("color:#666;font-size:9px;")
+        reference_form.addRow("状态:", self.lbl_reference_status)
+        tl_ctrl.addLayout(reference_form)
         self.chk_traj_all = QCheckBox("全局轨迹显示总开关")
         self.chk_traj_all.setChecked(True)
         self.chk_traj_all.setStyleSheet("font-weight: bold;")
@@ -571,12 +599,20 @@ class MainWindow(QMainWindow):
         self.chk_traj_actual = QCheckBox("实际飞行轨迹 (蓝色实线)")
         self.chk_traj_actual.setChecked(True)
         tl_ctrl.addWidget(self.chk_traj_actual)
-        self.chk_traj_expected = QCheckBox("期望轨迹 (红色虚线)")
+        self.chk_traj_expected = QCheckBox("参考轨迹 (红色虚线)")
         self.chk_traj_expected.setChecked(True)
         tl_ctrl.addWidget(self.chk_traj_expected)
+        self.chk_show_current_position = QCheckBox("显示无人机当前位置")
+        self.chk_show_current_position.setChecked(True)
+        tl_ctrl.addWidget(self.chk_show_current_position)
+        self.chk_show_local_grid = QCheckBox("显示局部网格图")
+        self.chk_show_local_grid.setChecked(True)
+        tl_ctrl.addWidget(self.chk_show_local_grid)
         self.chk_traj_all.toggled.connect(self._on_traj_all_toggled)
         self.chk_traj_actual.toggled.connect(self._on_traj_toggle_changed)
         self.chk_traj_expected.toggled.connect(self._on_traj_toggle_changed)
+        self.chk_show_current_position.toggled.connect(self._on_map_display_toggle)
+        self.chk_show_local_grid.toggled.connect(self._on_map_display_toggle)
         self._load_traj_settings()
         lay.addWidget(tg_ctrl)
 
@@ -717,7 +753,8 @@ class MainWindow(QMainWindow):
         self.lbl_oct_ph.setAlignment(Qt.AlignCenter)
         self.lbl_oct_ph.setStyleSheet("QLabel{font-size:14px;color:#666;padding:20px;background:#f5f5f5;border-radius:8px}")
         self.tab_oct_lay.addWidget(self.lbl_oct_ph)
-        self.tab_widget.addTab(self.tab_oct, "🗺️ 八叉树")
+        octree_tab_index = self.tab_widget.addTab(self.tab_oct, "🗺️ 八叉树")
+        self.tab_widget.setTabVisible(octree_tab_index, False)
 
         self.tab_ogm = QWidget()
         self.tab_ogm_lay = QVBoxLayout(self.tab_ogm)
@@ -1083,8 +1120,119 @@ class MainWindow(QMainWindow):
         self.combo_local_pc_topic.blockSignals(False)
         if self.combo_local_pc_topic.currentData():
             self._pc2_topic = self.combo_local_pc_topic.currentData()
+        # Reference trajectories use the same parseable pose topics as the
+        # local trajectory selector, but are kept as an independent choice.
+        saved_reference = self.settings.value("reference_topic", "", type=str)
+        if not saved_reference:
+            saved_reference = QSettings(
+                "ROSBagAnalyzer", "TrajectorySettings").value(
+                    "reference_topic", "", type=str)
+        previous_reference = self.combo_reference_topic.currentData()
+        self.combo_reference_topic.blockSignals(True)
+        self.combo_reference_topic.clear()
+        for topic in pose_topics:
+            self.combo_reference_topic.addItem(topic, topic)
+        preferred = saved_reference if saved_reference in pose_topics else previous_reference
+        actual = self.combo_local_traj_topic.currentData()
+        if preferred in pose_topics:
+            self.combo_reference_topic.setCurrentIndex(pose_topics.index(preferred))
+        else:
+            candidates = [topic for topic in pose_topics
+                          if topic == "/position_exp" or
+                          "expected" in topic.lower() or "reference" in topic.lower()]
+            candidates = candidates or [topic for topic in pose_topics if topic != actual]
+            if candidates:
+                self.combo_reference_topic.setCurrentIndex(pose_topics.index(candidates[0]))
+        self.combo_reference_topic.blockSignals(False)
         self._on_local_alignment_changed()
         self._update_time_range()
+        self._on_reference_source_changed()
+
+    def _on_reference_source_changed(self, *_args):
+        """Switch between a pose topic and an XML reference trajectory."""
+        source = self.combo_reference_source.currentData() or "topic"
+        is_xml = source == "xml"
+        self.combo_reference_topic.setEnabled(not is_xml)
+        self.edit_reference_xml.setEnabled(is_xml)
+        self.btn_reference_xml.setEnabled(is_xml)
+        self.settings.setValue("reference_source", source)
+        self._load_reference_data(show_error=False)
+
+    def _on_reference_topic_changed(self, *_args):
+        topic = self.combo_reference_topic.currentData() or ""
+        self.settings.setValue("reference_topic", topic)
+        if self.combo_reference_source.currentData() == "topic":
+            self._load_reference_data(show_error=False)
+
+    def _choose_reference_xml(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择参考轨迹 XML", self.reference_xml_path or "",
+            "XML文件 (*.xml);;所有文件 (*)")
+        if not path:
+            return
+        self.reference_xml_path = path
+        self.edit_reference_xml.setText(path)
+        self.settings.setValue("reference_xml_path", path)
+        self._load_reference_data(show_error=True)
+
+    def _load_reference_data(self, show_error=False):
+        """Load the selected reference source and clear stale data on error."""
+        self._reference_xml_data = None
+        source = self.combo_reference_source.currentData() or "topic"
+        if source == "xml":
+            path = self.reference_xml_path or self.edit_reference_xml.text().strip()
+            if not path:
+                self.lbl_reference_status.setText("未选择XML文件")
+                self._expected_traj_xy = None
+                if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
+                   (self.local_ogm is not None and self.local_ogm.grid is not None):
+                    self._refresh_ogm_display()
+                return
+            try:
+                self._reference_xml_data = load_reference_trajectory_xml(path)
+            except TrajectoryXmlError as exc:
+                self.lbl_reference_status.setText(f"加载失败: {exc}")
+                self.lbl_reference_status.setStyleSheet("color:#c62828;font-size:9px;")
+                if show_error:
+                    QMessageBox.critical(self, "参考轨迹XML无效", str(exc), QMessageBox.Ok)
+                self._expected_traj_xy = None
+                if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
+                   (self.local_ogm is not None and self.local_ogm.grid is not None):
+                    self._refresh_ogm_display()
+                return
+            self.lbl_reference_status.setStyleSheet("color:#2e7d32;font-size:9px;")
+            self.lbl_reference_status.setText(
+                f"已加载XML参考轨迹: {len(self._reference_xml_data.x)} 点（继承实际轨迹参考系）")
+        else:
+            topic = self.combo_reference_topic.currentData()
+            if not topic or not self.parser:
+                self.lbl_reference_status.setText("未选择参考轨迹话题")
+                self._expected_traj_xy = None
+                if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
+                   (self.local_ogm is not None and self.local_ogm.grid is not None):
+                    self._refresh_ogm_display()
+                return
+            try:
+                data = self.current_pose_data.get(topic)
+                if data is None:
+                    data = self.parser.extract_pose_data(topic)
+                    if data is not None:
+                        self.current_pose_data[topic] = data
+                if data is None or len(data.x) == 0:
+                    raise ValueError("话题中没有可解析的位姿点")
+                self.lbl_reference_status.setStyleSheet("color:#2e7d32;font-size:9px;")
+                self.lbl_reference_status.setText(f"已加载话题参考轨迹: {len(data.x)} 点")
+            except Exception as exc:
+                self.lbl_reference_status.setStyleSheet("color:#c62828;font-size:9px;")
+                self.lbl_reference_status.setText(f"加载失败: {exc}")
+                self._expected_traj_xy = None
+                if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
+                   (self.local_ogm is not None and self.local_ogm.grid is not None):
+                    self._refresh_ogm_display()
+                return
+        if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
+           (self.local_ogm is not None and self.local_ogm.grid is not None):
+            self._refresh_ogm_display()
 
     def _get_local_traj_topic(self):
         if hasattr(self, 'combo_local_traj_topic'):
@@ -1318,6 +1466,7 @@ class MainWindow(QMainWindow):
         self._clear_canvas(self.tab_3d_lay, 'canvas_3d', '_toolbar_3d', self.lbl_3d_ph)
         self._clear_canvas(self.tab_oct_lay, 'canvas_octree', '_toolbar_octree', self.lbl_oct_ph)
         self._clear_canvas(self.tab_ogm_lay, 'canvas_ogm', '_toolbar_ogm', self.lbl_ogm_ph)
+        self.lbl_ogm_ph.setText("在\"建图处理\"中配置参数\n点击\"🌍 生成全局/局部占据网格图\"")
         self.text_filter.clear()
         self.statusBar().showMessage("所有曲线和数据已清除")
         QMessageBox.information(self, "清除完成", "所有位姿数据和图表已清除。", QMessageBox.Ok)
@@ -1936,13 +2085,12 @@ class MainWindow(QMainWindow):
         self.lbl_gt_pos.setText(f"({pos[0]:.2f}, {pos[1]:.2f})")
 
     def _extract_trajectory_data(self):
-        """提取实际和期望轨迹数据并应用坐标转换
+        """提取实际和参考轨迹数据并应用坐标转换
         
         实际轨迹：根据当前时间点截取（从起始到当前时间）
-        期望轨迹：完整显示所有数据
+        参考轨迹：完整显示所有数据，不受时间滑块截断
         """
         gt_topic = self._get_local_traj_topic()
-        exp_topic = '/position_exp'
         t_point = self.spin_time_point.value()
         
         if gt_topic in self.current_pose_data:
@@ -1957,34 +2105,26 @@ class MainWindow(QMainWindow):
                     self._actual_traj_xy = None
                     print(f"[WARN] 时间点 {t_point:.2f}s 之前无实际轨迹数据")
         
-        if self.parser is not None:
-            topic_names = self.parser.get_topic_names()
-            exp_candidates = [t for t in topic_names if 'position_exp' in t or 'expected' in t or 'reference' in t]
-            if exp_topic not in topic_names and exp_candidates:
-                exp_topic = exp_candidates[0]
-                print(f"[INFO] 使用话题 '{exp_topic}' 作为期望轨迹数据源")
-            
-            if exp_topic in topic_names and exp_topic not in self.current_pose_data:
-                try:
-                    pd = self.parser.extract_pose_data(exp_topic)
-                    if pd and len(pd.x) > 0:
-                        self.current_pose_data[exp_topic] = pd
-                        print(f"[OK] 期望轨迹数据已提取: {len(pd.x)} 点")
-                    else:
-                        print(f"[WARN] 话题 '{exp_topic}' 提取结果为空")
-                except Exception as e:
-                    print(f"[WARN] 提取期望轨迹失败: {str(e)}")
-        
-        if exp_topic in self.current_pose_data:
-            pd = self.current_pose_data[exp_topic]
-            if len(pd.x) > 0:
-                raw = np.column_stack([pd.x, pd.y])
-                self._expected_traj_xy = self.coord_transformer.transform_trajectory(raw)
-                print(f"[OK] 期望轨迹已转换: {len(raw)} 点, 范围 X=[{self._expected_traj_xy[:,0].min():.1f},{self._expected_traj_xy[:,0].max():.1f}] Y=[{self._expected_traj_xy[:,1].min():.1f},{self._expected_traj_xy[:,1].max():.1f}]")
+        reference_data = self._reference_xml_data
+        reference_topic = self.combo_reference_topic.currentData()
+        if (self.combo_reference_source.currentData() or "topic") == "topic":
+            if reference_topic and self.parser:
+                reference_data = self.current_pose_data.get(reference_topic)
+                if reference_data is None:
+                    try:
+                        reference_data = self.parser.extract_pose_data(reference_topic)
+                        if reference_data is not None:
+                            self.current_pose_data[reference_topic] = reference_data
+                    except Exception as exc:
+                        print(f"[WARN] 提取参考轨迹失败: {exc}")
+            else:
+                reference_data = None
+        if reference_data is not None and len(reference_data.x) > 0:
+            raw = np.column_stack([reference_data.x, reference_data.y])
+            self._expected_traj_xy = self.coord_transformer.transform_trajectory(raw)
+            print(f"[OK] 参考轨迹已转换: {len(raw)} 点")
         else:
             self._expected_traj_xy = None
-            if self.parser is not None:
-                print(f"[WARN] 未找到期望轨迹话题 (已搜索: /position_exp, *position_exp*, *expected*, *reference*)")
     
     def _build_trajectory_overlay(self) -> TrajectoryOverlay:
         """构建轨迹叠加配置"""
@@ -1995,6 +2135,7 @@ class MainWindow(QMainWindow):
             show_actual=self.chk_traj_actual.isChecked() and self.chk_traj_all.isChecked(),
             show_expected=self.chk_traj_expected.isChecked() and self.chk_traj_all.isChecked(),
             show_all=self.chk_traj_all.isChecked(),
+            show_current_position=self.chk_show_current_position.isChecked(),
             actual_color=(0, 0, 1.0),
             expected_color=(1.0, 0, 0),
             actual_linewidth=2.0,
@@ -2011,35 +2152,80 @@ class MainWindow(QMainWindow):
     def _on_traj_toggle_changed(self):
         self._save_traj_settings()
         if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
+             (self.local_ogm is not None and self.local_ogm.grid is not None):
+            self._refresh_ogm_display()
+
+    def _on_map_display_toggle(self, *_args):
+        self._save_traj_settings()
+        if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
            (self.local_ogm is not None and self.local_ogm.grid is not None):
             self._refresh_ogm_display()
     
     def _refresh_ogm_display(self):
         """刷新占据网格图显示（应用轨迹设置变更）"""
         overlay = self._build_trajectory_overlay()
-        if self.global_ogm is not None and self.global_ogm.grid is not None and \
+        show_local = self.chk_show_local_grid.isChecked()
+        if show_local and self.global_ogm is not None and self.global_ogm.grid is not None and \
            self.local_ogm is not None and self.local_ogm.grid is not None:
             self._show_ogm_dual(overlay)
         elif self.global_ogm is not None and self.global_ogm.grid is not None:
             center = self._get_gt_position()
             self._show_ogm_single(self.global_ogm, "全局占据网格图",
                                   center=center, overlay=overlay)
-        elif self.local_ogm is not None and self.local_ogm.grid is not None:
+        elif self.local_ogm is not None and self.local_ogm.grid is not None and show_local:
             center = self._local_center if hasattr(self, '_local_center') and self._local_center is not None else None
             self._show_ogm_single(self.local_ogm, "局部占据网格图",
                                   center=center, overlay=overlay, is_local=True)
+        elif self.local_ogm is not None and self.local_ogm.grid is not None:
+            self._clear_canvas(self.tab_ogm_lay, 'canvas_ogm', '_toolbar_ogm', self.lbl_ogm_ph)
+            self.lbl_ogm_ph.setText("局部地图已生成但显示已关闭")
     
     def _save_traj_settings(self):
-        settings = QSettings("ROSBagAnalyzer", "TrajectorySettings")
-        settings.setValue("show_all", self.chk_traj_all.isChecked())
-        settings.setValue("show_actual", self.chk_traj_actual.isChecked())
-        settings.setValue("show_expected", self.chk_traj_expected.isChecked())
-    
+        legacy = QSettings("ROSBagAnalyzer", "TrajectorySettings")
+        values = {
+            "show_all": self.chk_traj_all.isChecked(),
+            "show_actual": self.chk_traj_actual.isChecked(),
+            "show_expected": self.chk_traj_expected.isChecked(),
+            "show_current_position": self.chk_show_current_position.isChecked(),
+            "show_local_grid": self.chk_show_local_grid.isChecked(),
+            "reference_source": self.combo_reference_source.currentData() or "topic",
+            "reference_topic": self.combo_reference_topic.currentData() or "",
+            "reference_xml_path": self.reference_xml_path,
+        }
+        for key, value in values.items():
+            legacy.setValue(key, value)
+            self.settings.setValue(key, value)
+
     def _load_traj_settings(self):
-        settings = QSettings("ROSBagAnalyzer", "TrajectorySettings")
-        self.chk_traj_all.setChecked(settings.value("show_all", True, type=bool))
-        self.chk_traj_actual.setChecked(settings.value("show_actual", True, type=bool))
-        self.chk_traj_expected.setChecked(settings.value("show_expected", True, type=bool))
+        legacy = QSettings("ROSBagAnalyzer", "TrajectorySettings")
+
+        def value(key, default, value_type):
+            if self.settings.contains(key):
+                return self.settings.value(key, default, type=value_type)
+            return legacy.value(key, default, type=value_type)
+
+        widgets = (
+            self.chk_traj_all, self.chk_traj_actual, self.chk_traj_expected,
+            self.chk_show_current_position, self.chk_show_local_grid,
+            self.combo_reference_source, self.edit_reference_xml,
+        )
+        for widget in widgets:
+            widget.blockSignals(True)
+        self.chk_traj_all.setChecked(value("show_all", True, bool))
+        self.chk_traj_actual.setChecked(value("show_actual", True, bool))
+        self.chk_traj_expected.setChecked(value("show_expected", True, bool))
+        self.chk_show_current_position.setChecked(value("show_current_position", True, bool))
+        self.chk_show_local_grid.setChecked(value("show_local_grid", True, bool))
+        source = value("reference_source", "topic", str)
+        self.combo_reference_source.setCurrentIndex(
+            max(0, self.combo_reference_source.findData(source)))
+        self.reference_xml_path = value("reference_xml_path", "", str)
+        self.edit_reference_xml.setText(self.reference_xml_path)
+        for widget in widgets:
+            widget.blockSignals(False)
+        self.chk_traj_actual.setEnabled(self.chk_traj_all.isChecked())
+        self.chk_traj_expected.setEnabled(self.chk_traj_all.isChecked())
+        self._on_reference_source_changed()
 
     def build_global_ogm(self):
         chunk_factory = self._pointcloud_chunk_factory()
@@ -2058,7 +2244,7 @@ class MainWindow(QMainWindow):
             else:
                 self.global_ogm.build(pts, sensor_positions=sensor_pos)
             overlay = self._build_trajectory_overlay()
-            if self.local_ogm is not None and self.local_ogm.grid is not None:
+            if self.chk_show_local_grid.isChecked() and self.local_ogm is not None and self.local_ogm.grid is not None:
                 self._show_ogm_dual(overlay)
             else:
                 self._show_ogm_single(self.global_ogm, "全局占据网格图",
@@ -2091,13 +2277,7 @@ class MainWindow(QMainWindow):
                         chunk_factory, center, sensor_position=center)
                 else:
                     self.local_ogm.build_local(pts, center, sensor_position=center)
-            overlay = self._build_trajectory_overlay()
-            if self.global_ogm is not None and self.global_ogm.grid is not None:
-                self._show_ogm_dual(overlay)
-            else:
-                self._show_ogm_single(self.local_ogm,
-                    f"局部占据网格图 (中心: {center[0]:.1f}, {center[1]:.1f})",
-                    center=center, overlay=overlay, is_local=True)
+            self._refresh_ogm_display()
         except Exception as e:
             import traceback; traceback.print_exc()
             QMessageBox.critical(self, "错误", str(e), QMessageBox.Ok)
@@ -2106,9 +2286,11 @@ class MainWindow(QMainWindow):
         if ogm is None or ogm.grid is None:
             return
         self._clear_canvas(self.tab_ogm_lay, 'canvas_ogm', '_toolbar_ogm', self.lbl_ogm_ph)
+        self.lbl_ogm_ph.setText("在\"建图处理\"中配置参数\n点击\"🌍 生成全局/局部占据网格图\"")
         self.lbl_ogm_ph.hide()
         local_bounds = None
-        if ogm is self.global_ogm and self.local_ogm is not None:
+        if (self.chk_show_local_grid.isChecked() and ogm is self.global_ogm and
+                self.local_ogm is not None):
             local_bounds = self.local_ogm.local_bounds
         fig = ogm.visualize(title=title, local_bounds=local_bounds, center=center,
                            trajectory_overlay=overlay, is_local=is_local)

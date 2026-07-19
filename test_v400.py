@@ -317,6 +317,23 @@ class TestChunkedMapping(unittest.TestCase):
         np.testing.assert_array_equal(actual.grid, expected.grid)
 
 
+class TestOccupancyGridRendering(unittest.TestCase):
+    def test_status_colors_are_discrete_black_white_gray(self):
+        from matplotlib.colors import to_rgba
+        ogm = OccupancyGridMap(OccupancyGridConfig(resolution=1.0))
+        ogm.grid = np.array([[-1, 0, 100]], dtype=np.int8)
+        ogm.origin = np.zeros(2)
+        ogm.grid_size = (1, 3)
+        figure = ogm.visualize()
+        image = figure.axes[0].images[0]
+        self.assertEqual(tuple(image.cmap(0)[:3]), to_rgba('#808080')[:3])
+        self.assertEqual(tuple(image.cmap(1)[:3]), to_rgba('#FFFFFF')[:3])
+        self.assertEqual(tuple(image.cmap(2)[:3]), to_rgba('#000000')[:3])
+        self.assertEqual(image.norm(0), 0)
+        self.assertEqual(image.norm(1), 1)
+        self.assertEqual(image.norm(2), 2)
+
+
 class TestMainWindowUi(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

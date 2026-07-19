@@ -39,6 +39,10 @@ class TestCoordinateTransformer(unittest.TestCase):
         expected = np.array([[-1.0, -2.0], [-3.0, -4.0], [-5.0, -6.0]])
         np.testing.assert_array_almost_equal(ttraj, expected)
 
+    def test_transform_point_with_yaw(self):
+        ct = CoordinateTransformer(flip_x=False, flip_y=False, rotation_deg=90.0)
+        np.testing.assert_allclose(ct.transform_point(np.array([1.0, 0.0])), [0.0, 1.0], atol=1e-8)
+
     def test_round_trip_precision(self):
         pts = np.random.randn(100, 2) * 10
         transformed = self.ct.transform_trajectory(pts)

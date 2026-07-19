@@ -43,18 +43,37 @@ class CoordinateTransformer:
     """
     
     def __init__(self, flip_x: bool = True, flip_y: bool = True,
-                 offset_x: float = 0.0, offset_y: float = 0.0):
+                 offset_x: float = 0.0, offset_y: float = 0.0,
+                 rotation_deg: float = 0.0):
         """
         Args:
             flip_x: 是否翻转x轴
             flip_y: 是否翻转y轴
             offset_x: x轴偏移量（翻转后叠加）
             offset_y: y轴偏移量（翻转后叠加）
+            rotation_deg: XY平面旋转角度（度，翻转后、平移前）
         """
         self.flip_x = flip_x
         self.flip_y = flip_y
         self.offset_x = offset_x
         self.offset_y = offset_y
+        self.rotation_deg = rotation_deg
+
+    def _transform_xy(self, xy: np.ndarray) -> np.ndarray:
+        values = np.asarray(xy, dtype=float).copy()
+        if self.flip_x:
+            values[..., 0] *= -1.0
+        if self.flip_y:
+            values[..., 1] *= -1.0
+        angle = np.deg2rad(self.rotation_deg)
+        if abs(angle) > 1e-12:
+            cos_a, sin_a = np.cos(angle), np.sin(angle)
+            x_values = values[..., 0].copy()
+            values[..., 0] = cos_a * x_values - sin_a * values[..., 1]
+            values[..., 1] = sin_a * x_values + cos_a * values[..., 1]
+        values[..., 0] += self.offset_x
+        values[..., 1] += self.offset_y
+        return values
     
     def transform_point(self, point: np.ndarray) -> np.ndarray:
         """转换单个点坐标
@@ -65,15 +84,8 @@ class CoordinateTransformer:
         Returns:
             转换后的坐标
         """
-        result = point.copy()
-        if self.flip_x:
-            result[0] = -result[0] + self.offset_x
-        else:
-            result[0] = result[0] + self.offset_x
-        if self.flip_y:
-            result[1] = -result[1] + self.offset_y
-        else:
-            result[1] = result[1] + self.offset_y
+        result = np.asarray(point, dtype=float).copy()
+        result[:2] = self._transform_xy(result[:2])
         return result
     
     def transform_trajectory(self, xy: np.ndarray) -> np.ndarray:
@@ -85,15 +97,8 @@ class CoordinateTransformer:
         Returns:
             转换后的坐标数组
         """
-        result = xy.copy()
-        if self.flip_x:
-            result[:, 0] = -result[:, 0] + self.offset_x
-        else:
-            result[:, 0] = result[:, 0] + self.offset_x
-        if self.flip_y:
-            result[:, 1] = -result[:, 1] + self.offset_y
-        else:
-            result[:, 1] = result[:, 1] + self.offset_y
+        result = np.asarray(xy, dtype=float).copy()
+        result[:, :2] = self._transform_xy(result[:, :2])
         return result
 
 
@@ -715,7 +720,7 @@ class OccupancyGridMap:
             Figure: matplotlib Figure对象
         """
         from matplotlib.figure import Figure
-        from matplotlib.colors import ListedColormap
+        from matplotlib.colors import BoundaryNorm, ListedColormap
         from matplotlib.patches import Rectangle, FancyArrowPatch
         
         if self.grid is None:
@@ -728,8 +733,9 @@ class OccupancyGridMap:
         fig = fig or Figure(figsize=(10, 10), dpi=100)
         ax = fig.add_subplot(111)
         
-        colors = ['#D0D0D0', '#FFFFFF', '#1A1A1A']
+        colors = ['#808080', '#FFFFFF', '#000000']
         cmap = ListedColormap(colors)
+        norm = BoundaryNorm([-0.5, 0.5, 1.5, 2.5], cmap.N)
         
         display_grid = self.grid.copy().astype(float)
         display_grid[display_grid == self.config.unknown_value] = 0
@@ -743,8 +749,8 @@ class OccupancyGridMap:
             self.origin[1] + self.grid_size[0] * self.config.resolution,
         ]
         
-        ax.imshow(display_grid, cmap=cmap, origin='lower', extent=extent,
-                 interpolation='nearest', vmin=0, vmax=2)
+        ax.imshow(display_grid, cmap=cmap, norm=norm, origin='lower', extent=extent,
+                 interpolation='nearest')
         
         if local_bounds is not None:
             min_xy, max_xy = local_bounds
@@ -989,13 +995,14 @@ class OccupancyGridMap:
             Figure: matplotlib Figure对象
         """
         from matplotlib.figure import Figure
-        from matplotlib.colors import ListedColormap
+        from matplotlib.colors import BoundaryNorm, ListedColormap
         from matplotlib.patches import Rectangle
         
         fig = Figure(figsize=(16, 8), dpi=100)
         
-        colors = ['#D0D0D0', '#FFFFFF', '#1A1A1A']
+        colors = ['#808080', '#FFFFFF', '#000000']
         cmap = ListedColormap(colors)
+        norm = BoundaryNorm([-0.5, 0.5, 1.5, 2.5], cmap.N)
         
         # --- 全局图 ---
         ax1 = fig.add_subplot(121)
@@ -1011,8 +1018,8 @@ class OccupancyGridMap:
                 global_ogm.origin[1],
                 global_ogm.origin[1] + global_ogm.grid_size[0] * global_ogm.config.resolution,
             ]
-            ax1.imshow(dg, cmap=cmap, origin='lower', extent=g_extent,
-                      interpolation='nearest', vmin=0, vmax=2)
+            ax1.imshow(dg, cmap=cmap, norm=norm, origin='lower', extent=g_extent,
+                      interpolation='nearest')
             
             local_bounds = self.local_bounds
             if local_bounds is not None:
@@ -1084,8 +1091,8 @@ class OccupancyGridMap:
                 self.origin[1],
                 self.origin[1] + self.grid_size[0] * self.config.resolution,
             ]
-            ax2.imshow(dg, cmap=cmap, origin='lower', extent=l_extent,
-                      interpolation='nearest', vmin=0, vmax=2)
+            ax2.imshow(dg, cmap=cmap, norm=norm, origin='lower', extent=l_extent,
+                      interpolation='nearest')
             
             if self._local_center is not None:
                 ax2.plot(self._local_center[0], self._local_center[1], 'r^',

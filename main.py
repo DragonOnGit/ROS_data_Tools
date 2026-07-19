@@ -202,9 +202,11 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         layout = QHBoxLayout(central)
         splitter = QSplitter(Qt.Horizontal)
-        splitter.addWidget(self._create_left_panel())
+        left_panel = self._create_left_panel()
+        left_panel.setMinimumWidth(440)
+        splitter.addWidget(left_panel)
         splitter.addWidget(self._create_right_panel())
-        splitter.setSizes([380, 1120])
+        splitter.setSizes([480, 1020])
         layout.addWidget(splitter)
 
     # ==================== Left Panel ====================
@@ -475,6 +477,56 @@ class MainWindow(QMainWindow):
         self.spin_local_range = QDoubleSpinBox(); self.spin_local_range.setRange(1.0, 1000.0)
         self.spin_local_range.setValue(10.0); self.spin_local_range.setSingleStep(1.0)
         gl.addRow("局部范围(m):", self.spin_local_range)
+
+        align_g = QGroupBox("局部轨迹坐标对齐")
+        align_l = QFormLayout(align_g)
+        self.combo_local_traj_topic = QComboBox()
+        self.combo_local_traj_topic.currentIndexChanged.connect(self._on_local_traj_topic_changed)
+        align_l.addRow("轨迹话题:", self.combo_local_traj_topic)
+        self.combo_local_pc_topic = QComboBox()
+        self.combo_local_pc_topic.currentIndexChanged.connect(self._on_local_pc_topic_changed)
+        align_l.addRow("点云话题:", self.combo_local_pc_topic)
+        self.lbl_local_frame_alignment = QLabel("未加载话题坐标系")
+        self.lbl_local_frame_alignment.setWordWrap(True)
+        self.lbl_local_frame_alignment.setStyleSheet("color:#666;font-size:9px;")
+        align_l.addRow("参考坐标系:", self.lbl_local_frame_alignment)
+        self.chk_local_flip_x = QCheckBox("翻转X轴")
+        self.chk_local_flip_x.setChecked(True)
+        self.chk_local_flip_y = QCheckBox("翻转Y轴")
+        self.chk_local_flip_y.setChecked(True)
+        flip_l = QHBoxLayout()
+        flip_l.addWidget(self.chk_local_flip_x)
+        flip_l.addWidget(self.chk_local_flip_y)
+        align_l.addRow("轴方向:", flip_l)
+        self.dspin_local_offset_x = QDoubleSpinBox()
+        self.dspin_local_offset_x.setRange(-100000.0, 100000.0)
+        self.dspin_local_offset_x.setDecimals(4)
+        self.dspin_local_offset_x.setSingleStep(0.1)
+        self.dspin_local_offset_y = QDoubleSpinBox()
+        self.dspin_local_offset_y.setRange(-100000.0, 100000.0)
+        self.dspin_local_offset_y.setDecimals(4)
+        self.dspin_local_offset_y.setSingleStep(0.1)
+        offset_l = QHBoxLayout()
+        offset_l.addWidget(QLabel("X")); offset_l.addWidget(self.dspin_local_offset_x)
+        offset_l.addWidget(QLabel("Y")); offset_l.addWidget(self.dspin_local_offset_y)
+        align_l.addRow("平移(m):", offset_l)
+        self.dspin_local_yaw = QDoubleSpinBox()
+        self.dspin_local_yaw.setRange(-180.0, 180.0)
+        self.dspin_local_yaw.setDecimals(3)
+        self.dspin_local_yaw.setSingleStep(1.0)
+        align_l.addRow("Yaw旋转(度):", self.dspin_local_yaw)
+        self.lbl_local_alignment_status = QLabel("修改参数后重新生成局部地图即可生效")
+        self.lbl_local_alignment_status.setStyleSheet("color:#1565C0;font-size:9px;")
+        align_l.addRow(self.lbl_local_alignment_status)
+        for widget in (
+            self.chk_local_flip_x, self.chk_local_flip_y,
+            self.dspin_local_offset_x, self.dspin_local_offset_y, self.dspin_local_yaw,
+        ):
+            if hasattr(widget, 'valueChanged'):
+                widget.valueChanged.connect(self._on_local_alignment_changed)
+            else:
+                widget.toggled.connect(self._on_local_alignment_changed)
+        lay.addWidget(align_g)
         
         time_sep = QLabel("── 时间点选择 ──")
         time_sep.setAlignment(Qt.AlignCenter)
@@ -933,6 +985,8 @@ class MainWindow(QMainWindow):
         info = self.parser.topics_info.get(topic_name)
         if info and 'PointCloud2' in info.msg_type:
             self._pc2_topic = topic_name
+            if hasattr(self, 'combo_local_pc_topic'):
+                self.combo_local_pc_topic.setCurrentText(topic_name)
             self.lbl_gt_pos.setText(f"点云CSV已选择: {info.csv_row_count} 点")
             self.statusBar().showMessage(
                 f"已选择 '{topic_name}'，建图时将按需从CSV读取 {info.csv_row_count} 个点")
@@ -992,6 +1046,116 @@ class MainWindow(QMainWindow):
         self.combo_rule_source.addItems(sorted(frame for frame in frames if frame))
         self._sync_rule_source()
         self._refresh_transform_selection()
+
+    def _refresh_local_map_topics(self):
+        if not self.parser or not hasattr(self, 'combo_local_traj_topic'):
+            return
+        pose_topics = [
+            name for name, info in sorted(self.parser.topics_info.items())
+            if self.parser.store.manifest['topics'][name].get('schema') == 'pose'
+        ]
+        point_topics = [
+            name for name, info in sorted(self.parser.topics_info.items())
+            if 'PointCloud2' in info.msg_type
+        ]
+        previous_traj = self.combo_local_traj_topic.currentData()
+        previous_pc = self.combo_local_pc_topic.currentData()
+        self.combo_local_traj_topic.blockSignals(True)
+        self.combo_local_pc_topic.blockSignals(True)
+        self.combo_local_traj_topic.clear()
+        self.combo_local_pc_topic.clear()
+        for topic in pose_topics:
+            self.combo_local_traj_topic.addItem(topic, topic)
+        for topic in point_topics:
+            self.combo_local_pc_topic.addItem(topic, topic)
+        if previous_traj in pose_topics:
+            self.combo_local_traj_topic.setCurrentIndex(pose_topics.index(previous_traj))
+        elif '/robot1/robot/ground_truth' in pose_topics:
+            self.combo_local_traj_topic.setCurrentIndex(
+                pose_topics.index('/robot1/robot/ground_truth'))
+        if previous_pc in point_topics:
+            self.combo_local_pc_topic.setCurrentIndex(point_topics.index(previous_pc))
+        elif getattr(self, '_pc2_topic', None) in point_topics:
+            self.combo_local_pc_topic.setCurrentIndex(point_topics.index(self._pc2_topic))
+        elif point_topics:
+            self.combo_local_pc_topic.setCurrentIndex(0)
+        self.combo_local_traj_topic.blockSignals(False)
+        self.combo_local_pc_topic.blockSignals(False)
+        if self.combo_local_pc_topic.currentData():
+            self._pc2_topic = self.combo_local_pc_topic.currentData()
+        self._on_local_alignment_changed()
+        self._update_time_range()
+
+    def _get_local_traj_topic(self):
+        if hasattr(self, 'combo_local_traj_topic'):
+            topic = self.combo_local_traj_topic.currentData()
+            if topic:
+                return topic
+        if self.parser and '/robot1/robot/ground_truth' in self.parser.get_topic_names():
+            return '/robot1/robot/ground_truth'
+        if self.parser:
+            return next((name for name, info in self.parser.topics_info.items()
+                         if self.parser.store.manifest['topics'][name].get('schema') == 'pose'), None)
+        return None
+
+    def _get_local_pc_topic(self):
+        if hasattr(self, 'combo_local_pc_topic'):
+            topic = self.combo_local_pc_topic.currentData()
+            if topic:
+                return topic
+        topic = getattr(self, '_pc2_topic', None)
+        if self.parser and topic in self.parser.topics_info:
+            return topic
+        if self.parser:
+            return next((name for name, info in self.parser.topics_info.items()
+                         if 'PointCloud2' in info.msg_type), None)
+        return None
+
+    def _get_topic_frame(self, topic):
+        if not self.parser or not topic:
+            return ''
+        info = self.parser.topics_info.get(topic)
+        if not info:
+            return ''
+        entry = self.parser.store.manifest['topics'].get(topic, {})
+        transform = entry.get('transform') or {}
+        if transform.get('target_frame'):
+            return str(transform['target_frame'])
+        return info.frame_ids[0] if info.frame_ids else ''
+
+    def _on_local_traj_topic_changed(self):
+        self._update_time_range()
+        self._on_local_alignment_changed()
+
+    def _on_local_pc_topic_changed(self):
+        topic = self.combo_local_pc_topic.currentData()
+        if topic:
+            self._pc2_topic = topic
+        self._on_local_alignment_changed()
+
+    def _on_local_alignment_changed(self, *_args):
+        if not hasattr(self, 'chk_local_flip_x'):
+            return
+        self.coord_transformer = CoordinateTransformer(
+            flip_x=self.chk_local_flip_x.isChecked(),
+            flip_y=self.chk_local_flip_y.isChecked(),
+            offset_x=self.dspin_local_offset_x.value(),
+            offset_y=self.dspin_local_offset_y.value(),
+            rotation_deg=self.dspin_local_yaw.value())
+        if self.parser:
+            traj_topic = self._get_local_traj_topic()
+            pc_topic = self._get_local_pc_topic()
+            source = self._get_topic_frame(traj_topic) or '(未知)'
+            target = self._get_topic_frame(pc_topic) or '(未知)'
+            self.lbl_local_frame_alignment.setText(
+                f"轨迹 {source} → 点云 {target}\n"
+                f"当前: {'翻X ' if self.chk_local_flip_x.isChecked() else ''}"
+                f"{'翻Y ' if self.chk_local_flip_y.isChecked() else ''}"
+                f"Yaw {self.dspin_local_yaw.value():.2f}° "
+                f"Offset ({self.dspin_local_offset_x.value():.2f}, "
+                f"{self.dspin_local_offset_y.value():.2f})")
+            self.lbl_local_alignment_status.setText(
+                "对齐参数已更新；重新生成局部地图或刷新轨迹显示即可生效")
 
     def _sync_rule_source(self):
         if not self.parser:
@@ -1230,6 +1394,7 @@ class MainWindow(QMainWindow):
         self.text_info.setText(parser.get_statistics_report())
         self._update_time_range()
         self._refresh_coordinate_data()
+        self._refresh_local_map_topics()
         self.action_force_cache.setChecked(False)
         QMessageBox.information(self, "加载成功",
             f"发现 {len(parser.topics_info)} 个话题\n"
@@ -1587,7 +1752,7 @@ class MainWindow(QMainWindow):
     def _get_point_cloud(self) -> Optional[np.ndarray]:
         if self.parser is not None:
             ordered = list(self.parser.topics_info.items())
-            selected = getattr(self, '_pc2_topic', None)
+            selected = self._get_local_pc_topic()
             if selected in self.parser.topics_info:
                 ordered.sort(key=lambda item: item[0] != selected)
             for tn, info in ordered:
@@ -1620,7 +1785,7 @@ class MainWindow(QMainWindow):
     def _pointcloud_chunk_factory(self):
         if not self.parser:
             return None
-        topic = getattr(self, '_pc2_topic', None)
+        topic = self._get_local_pc_topic()
         if topic not in self.parser.topics_info or 'PointCloud2' not in self.parser.topics_info[topic].msg_type:
             topic = next((name for name, info in self.parser.topics_info.items()
                           if 'PointCloud2' in info.msg_type), None)
@@ -1683,7 +1848,9 @@ class MainWindow(QMainWindow):
 
     def _ensure_gt_data(self) -> bool:
         """确保ground_truth数据已加载"""
-        gt_topic = '/robot1/robot/ground_truth'
+        gt_topic = self._get_local_traj_topic()
+        if not gt_topic:
+            return False
         if gt_topic in self.current_pose_data:
             return True
         if self.parser and gt_topic in self.parser.get_topic_names():
@@ -1697,7 +1864,7 @@ class MainWindow(QMainWindow):
 
     def _get_gt_position(self) -> Optional[np.ndarray]:
         """获取当前时间点对应的无人机位置（地图坐标系）"""
-        gt_topic = '/robot1/robot/ground_truth'
+        gt_topic = self._get_local_traj_topic()
         if not self._ensure_gt_data():
             return None
         pd = self.current_pose_data.get(gt_topic)
@@ -1713,7 +1880,7 @@ class MainWindow(QMainWindow):
 
     def _update_time_range(self):
         """更新时间范围和滑块"""
-        gt_topic = '/robot1/robot/ground_truth'
+        gt_topic = self._get_local_traj_topic()
         if not self._ensure_gt_data():
             self.lbl_time_range.setText("未加载")
             return
@@ -1756,7 +1923,7 @@ class MainWindow(QMainWindow):
 
     def _update_position_display(self, t_point):
         """根据时间点更新无人机位置和高度显示"""
-        gt_topic = '/robot1/robot/ground_truth'
+        gt_topic = self._get_local_traj_topic()
         pd = self.current_pose_data.get(gt_topic)
         if pd is None or len(pd.x) == 0:
             return
@@ -1774,7 +1941,7 @@ class MainWindow(QMainWindow):
         实际轨迹：根据当前时间点截取（从起始到当前时间）
         期望轨迹：完整显示所有数据
         """
-        gt_topic = '/robot1/robot/ground_truth'
+        gt_topic = self._get_local_traj_topic()
         exp_topic = '/position_exp'
         t_point = self.spin_time_point.value()
         
@@ -1904,7 +2071,7 @@ class MainWindow(QMainWindow):
         center = self._get_gt_position()
         if center is None:
             QMessageBox.warning(self, "无位置数据",
-                "无法获取无人机位置！\n请先提取 /robot1/robot/ground_truth 话题数据。",
+                "无法获取轨迹位置！\n请先在“局部轨迹坐标对齐”中选择有效轨迹话题。",
                 QMessageBox.Ok); return
         self.lbl_gt_pos.setText(f"({center[0]:.2f}, {center[1]:.2f})")
         config = self._get_ogm_config()

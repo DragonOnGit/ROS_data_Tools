@@ -19,19 +19,13 @@ STORE_VERSION = 4
 
 
 def default_cache_root() -> Path:
-    """Return a writable, per-user cache directory without requiring Qt."""
-    try:
-        from PyQt5.QtCore import QStandardPaths
-
-        base = QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)
-        if base:
-            return Path(base) / "ROSDataTools" / "cache"
-    except Exception:
-        pass
-    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
-    if not base:
-        base = str(Path.home() / ".cache")
-    return Path(base) / "ROSDataTools" / "cache"
+    """Reproduce the v4 QStandardPaths location without importing Qt."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    app_local_data = base / "ROSDataTools" / "ROSDataTools"
+    return app_local_data / "ROSDataTools" / "cache"
 
 
 class TopicCsvWriter:

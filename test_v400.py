@@ -409,7 +409,7 @@ class TestMainWindowUi(unittest.TestCase):
     def test_v4_workflow_controls(self):
         window = self.window_class()
         try:
-            self.assertEqual(window.windowTitle(), "ROS Data Tools 4.0-alpha")
+            self.assertEqual(window.windowTitle(), "ROS Data Tools 5.0-alpha")
             self.assertFalse(window.windowIcon().isNull())
             self.assertEqual(window.topic_table.columnCount(), 6)
             self.assertEqual(window.tab_widget.count(), 7)

@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ROS Data Tools",
+  "version": "5.0.0-alpha.1",
+  "identifier": "io.github.dragonongit.ros-data-tools",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "ROS Data Tools 5.0-alpha",
+      "width": 1500,
+      "height": 920,
+      "minWidth": 1080,
+      "minHeight": 700,
+      "center": true
+    }],
+    "security": { "csp": null }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "appimage", "deb"],
+    "externalBin": ["binaries/ros-data-tools-backend"],
+    "icon": ["../../assets/app_logo.ico", "../../assets/app_logo.png"]
+  }
+}

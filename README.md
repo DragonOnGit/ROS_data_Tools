@@ -1,8 +1,8 @@
-# ROS Data Tools v4.0-alpha
+# ROS Data Tools v5.0-alpha
 
-ROS Data Tools 是一个面向 ROS1 `.bag` 文件的数据解析、坐标转换、轨迹分析和点云建图桌面工具。v4.0 将 rosbag 消息改为按话题流式写入 CSV，解析器不再把整个 bag 保存在内存中，并新增基于 TF 的三维点云坐标转换。
+ROS Data Tools 是一个面向 ROS1 `.bag` 文件的数据解析、坐标转换、轨迹分析和点云建图桌面工具。v5 使用 Tauri + React/TypeScript 重写桌面工作区，Python sidecar 继续复用 v4 的 CSV缓存、TF、点云转换、参考轨迹和占据网格核心。
 
-> `v4.0-alpha` 是首个公开预发布版本。建议保留原始 bag，并在正式任务中使用前核对 CSV、坐标转换和地图结果。
+> `v5.0-alpha` 是架构迁移预发布版本。PyQt旧界面通过 `legacy_main.py` 保留一个Alpha周期；建议保留原始bag，并在正式任务中使用前核对CSV、坐标转换和地图结果。
 
 ## 主要功能
 
@@ -14,19 +14,23 @@ ROS Data Tools 是一个面向 ROS1 `.bag` 文件的数据解析、坐标转换�
 - 转换后的点云保存为独立 CSV，原始数据始终保留。
 - 位姿曲线、2D/3D 轨迹、七种滤波、八叉树、全局/局部占据栅格及轨迹叠加。
 - 大点云建图使用 CSV 分块读取；八叉树使用磁盘 memmap，占据栅格使用两遍累计。
+- React工作区包含数据概览、坐标转换、位姿分析、建图和日志，并使用ECharts、Canvas和Three.js绘制。
+- Tauri负责本地文件对话框、sidecar生命周期和Windows/Ubuntu桌面打包。
+- Python sidecar仅监听 `127.0.0.1`，每次启动生成会话token；全量点云不会传输到浏览器。
 
 ## 环境要求
 
-- Python 3.8 或更高版本。
+- v5源码开发使用 Python 3.11、Node.js 20、pnpm和稳定版Rust工具链。
+- 打包用户无需安装Python、Node或Rust运行时。
 - Windows、Ubuntu、macOS；官方 `rosbag` 后端通常在配置完整 ROS1 环境的 Ubuntu/WSL 中使用。
 - 建议为 CSV 缓存预留大于原始 bag 体积 2 到 5 倍的磁盘空间。PointCloud2 展开为逐点 CSV 后可能明显大于 bag。
 
 ## 下载预编译版本
 
-从 [GitHub Releases](https://github.com/DragonOnGit/ROS_data_Tools/releases/tag/v4.0-alpha) 下载对应平台的附件：
+从 [GitHub Releases](https://github.com/DragonOnGit/ROS_data_Tools/releases/tag/v5.0-alpha) 下载对应平台的附件：
 
-- Windows x86_64：`ROSDataTools-v4.0-alpha-windows-x86_64.zip`
-- Ubuntu x86_64：`ROSDataTools-v4.0-alpha-ubuntu-x86_64.tar.gz`
+- Windows x86_64：NSIS安装包或 `ROSDataTools-v5.0-alpha-windows-x86_64.zip`
+- Ubuntu x86_64：AppImage、deb或 `ROSDataTools-v5.0-alpha-ubuntu-x86_64.tar.gz`
 - 文件校验：`SHA256SUMS.txt`
 
 Windows：解压 ZIP 后双击 `ROSDataTools.exe`。Alpha 版本尚未进行代码签名，若 SmartScreen 弹出提示，请先核对 SHA256，再选择“更多信息”并确认运行。
@@ -34,16 +38,15 @@ Windows：解压 ZIP 后双击 `ROSDataTools.exe`。Alpha 版本尚未进行代�
 Ubuntu：
 
 ```bash
-tar -xzf ROSDataTools-v4.0-alpha-ubuntu-x86_64.tar.gz
-chmod +x ROSDataTools
-./ROSDataTools
+chmod +x ROS_Data_Tools_5.0.0-alpha.1_amd64.AppImage
+./ROS_Data_Tools_5.0.0-alpha.1_amd64.AppImage
 ```
 
 若 Ubuntu 提示缺少桌面系统库，可安装 Qt/GL 常用运行库：
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 libxcb-xinerama0
+sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 libxcb-xinerama0 libwebkit2gtk-4.1-0
 ```
 
 预编译包使用纯 Python `rosbags` 后端，不要求安装 ROS。需要官方 `rosbag` 后端时，请在已配置 ROS1 的 Ubuntu 环境中使用下方源码方式运行。
@@ -52,7 +55,7 @@ sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 libxcb-xinerama0
 
 ```powershell
 # Windows PowerShell
-Get-FileHash .\ROSDataTools-v4.0-alpha-windows-x86_64.zip -Algorithm SHA256
+Get-FileHash .\ROSDataTools-v5.0-alpha-windows-x86_64.zip -Algorithm SHA256
 ```
 
 ```bash
@@ -66,32 +69,60 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 ```bash
 python -m pip install -r requirements.txt
+cd frontend
+pnpm install
 ```
 
-运行界面：
+开发运行React界面：
 
 ```bash
-python main.py
-python main.py -f /path/to/data.bag
+python -m backend.app --port 43821 --token dev-token
+cd frontend
+VITE_API_URL=http://127.0.0.1:43821 VITE_API_TOKEN=dev-token pnpm dev
+```
+
+运行Tauri桌面开发版：
+
+```bash
+cd frontend
+pnpm tauri dev
+```
+
+运行临时保留的PyQt旧界面：
+
+```bash
+python legacy_main.py
+python legacy_main.py -f /path/to/data.bag
 ```
 
 程序优先使用 ROS 环境提供的 `rosbag`；未检测到时使用 `rosbags`。
 
 ### 本地构建可执行文件
 
-构建脚本会安装 `requirements.txt` 和 `requirements-build.txt` 中的依赖，并使用 PyInstaller 生成单文件程序。必须在目标操作系统上执行对应脚本，Windows 构建不能直接生成 Ubuntu 可执行文件，反之亦然。
+构建脚本先使用PyInstaller生成无Qt的Python sidecar，再由Tauri把React资源、sidecar和桌面壳打包。必须在目标操作系统执行对应脚本，Windows不能直接生成Ubuntu产物，反之亦然。
 
 ```powershell
 # Windows PowerShell
-.\packaging\build_windows.ps1
+.\packaging\build_v5_windows.ps1
 ```
 
 ```bash
 # Ubuntu
-bash packaging/build_ubuntu.sh
+bash packaging/build_v5_ubuntu.sh
 ```
 
-输出位于 `dist/`，同时会在项目根目录生成用于发布的压缩包。推送 `v4.0-alpha` 标签时，[发布工作流](.github/workflows/release.yml) 会在 GitHub 原生 Windows/Ubuntu runner 上运行完整测试、构建两个平台附件、生成 `SHA256SUMS.txt` 并创建 prerelease。
+输出位于 `frontend/src-tauri/target/release/bundle/`，同时生成便携压缩包。推送 `v5.0-alpha` 标签时，[发布工作流](.github/workflows/release-v5.yml) 会在GitHub原生Windows/Ubuntu runner运行Python与React测试、构建两个平台附件、生成 `SHA256SUMS.txt` 并创建prerelease。
+
+### v5架构与API
+
+Tauri启动 `ros-data-tools-backend` sidecar，读取包含随机端口和token的JSON握手，再把运行时信息交给React。API统一使用 `/api/v1`，任务通过 `/ws/events` 推送进度、完成、失败和取消事件。
+
+- Bag导入、坐标转换和建图作为可取消后台job运行。
+- 话题和位姿使用分页/限制点数JSON。
+- 点云预览使用有界流式优先采样并返回Float32二进制。
+- 占据网格使用gzip压缩的行优先Int8数据，React Canvas按占据黑色、空闲白色、未知灰色绘制。
+- Windows注册表和Ubuntu Qt配置中的常用QSettings首次启动时迁移到JSON。
+- v4 `manifest.json`、原始CSV和转换CSV保持兼容，不要求重新导入有效缓存。
 
 ## 使用流程
 
@@ -263,6 +294,15 @@ python -m unittest discover -v
 - 更详细的 ROS 后端问题参见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。
 
 ## 版本历史
+
+### v5.0-alpha (2026-07-20)
+
+- 新增Tauri v2 + React/TypeScript桌面工作区和FastAPI/WebSocket sidecar。
+- 新增话题筛选、任务进度/取消、TF转换、ECharts位姿曲线、Three.js轨迹和Canvas占据网格界面。
+- 参考轨迹支持话题/XML、全局时间偏移、逐点时间微调和参考当前位置标记。
+- 点云预览改为严格有界LOD采样，全量转换和建图继续在Python侧分块执行。
+- 新增QSettings到JSON迁移、sidecar token认证、NSIS/AppImage/deb及便携包构建流程。
+- `legacy_main.py` 暂时保留PyQt旧界面一个Alpha周期。
 
 ### v4.0-alpha (2026-07-20)
 

@@ -1,0 +1,19 @@
+[package]
+name = "ros-data-tools"
+version = "5.0.0-alpha.1"
+description = "ROS bag analysis, transforms and mapping desktop tool"
+authors = ["ROS Data Tools contributors"]
+edition = "2021"
+
+[lib]
+name = "ros_data_tools_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"

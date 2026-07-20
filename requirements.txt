@@ -21,6 +21,10 @@ pyyaml>=6.0
 # 注意：可能存在某些兼容性问题，建议优先使用传统rosbag
 rosbags>=0.10.0
 
+# v5 headless sidecar API
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+
 # ====== ROS环境配置指南 ======
 #
 # 方案1: Ubuntu + ROS Noetic（推荐）

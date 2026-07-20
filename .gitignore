@@ -49,3 +49,8 @@ build/
 dist/
 release-stage/
 *.egg-info/
+.mpl-cache/
+frontend/node_modules/
+frontend/dist/
+frontend/src-tauri/target/
+frontend/src-tauri/binaries/ros-data-tools-backend*

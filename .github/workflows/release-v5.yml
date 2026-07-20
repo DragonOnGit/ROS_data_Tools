@@ -1,0 +1,81 @@
+name: Build and publish ROS Data Tools v5 alpha
+
+on:
+  push:
+    tags:
+      - "v5.0-alpha"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+            triple: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            platform: ubuntu-x86_64
+            triple: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - uses: pnpm/action-setup@v4
+        with: { version: 9 }
+      - uses: actions/setup-node@v4
+        with: { node-version: "20", cache: "pnpm", cache-dependency-path: frontend/pnpm-lock.yaml }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Ubuntu desktop libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 libxcb-xinerama0 libwebkit2gtk-4.1-dev librsvg2-dev
+      - name: Install Python and frontend dependencies
+        shell: bash
+        run: python -m pip install -r requirements.txt -r requirements-build.txt && pnpm --dir frontend install
+      - name: Run backend and legacy tests
+        shell: bash
+        run: python -m unittest discover -v
+      - name: Build frontend
+        shell: bash
+        run: pnpm --dir frontend build
+      - name: Build Tauri bundle
+        shell: bash
+        run: |
+          python -m PyInstaller --noconfirm --clean backend_sidecar.spec
+          mkdir -p frontend/src-tauri/binaries
+          cp "dist/ros-data-tools-backend${{ runner.os == 'Windows' && '.exe' || '' }}" "frontend/src-tauri/binaries/ros-data-tools-backend-${{ matrix.triple }}${{ runner.os == 'Windows' && '.exe' || '' }}"
+          pnpm --dir frontend tauri build
+      - name: Stage platform artifacts
+        shell: bash
+        run: |
+          mkdir -p release
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp frontend/src-tauri/target/release/bundle/nsis/*.exe release/
+            7z a "release/ROSDataTools-v5.0-alpha-windows-x86_64.zip" release/*.exe
+          else
+            cp frontend/src-tauri/target/release/bundle/appimage/*.AppImage release/
+            cp frontend/src-tauri/target/release/bundle/deb/*.deb release/
+            tar -czf "release/ROSDataTools-v5.0-alpha-ubuntu-x86_64.tar.gz" -C release .
+          fi
+      - uses: actions/upload-artifact@v4
+        with: { name: ${{ matrix.platform }}, path: release/*, if-no-files-found: error }
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: release, merge-multiple: true }
+      - name: Checksums
+        working-directory: release
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Publish prerelease
+        env: { GH_TOKEN: ${{ github.token }} }
+        run: gh release create "$GITHUB_REF_NAME" release/* --prerelease --title "ROS Data Tools v5.0-alpha" --notes-file packaging/RELEASE_NOTES_v5.0-alpha.md

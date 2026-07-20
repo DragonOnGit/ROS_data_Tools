@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{BufRead, BufReader},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, Command, Stdio},
     sync::Mutex,
     thread,
@@ -124,7 +124,7 @@ pub fn run() {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
-            }
+            };
         }
     });
 }

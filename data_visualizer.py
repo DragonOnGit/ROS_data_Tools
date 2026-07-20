@@ -271,7 +271,7 @@ class DataVisualizer:
         fig, ax = plt.subplots(figsize=figsize)
         fig.suptitle('2D运动轨迹 (2D Trajectory) - XY平面', fontsize=14, fontweight='bold')
         
-        topics_to_plot = topics if topics else list(self.pose_data_dict.keys())
+        topics_to_plot = list(self.pose_data_dict.keys()) if topics is None else topics
         
         for idx, topic_name in enumerate(topics_to_plot):
             color_idx = idx % len(self.colors)

@@ -47,4 +47,5 @@ deep_diagnose.py
 # 构建产物
 build/
 dist/
+release-stage/
 *.egg-info/

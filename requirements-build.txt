@@ -1,0 +1,2 @@
+# Build-only dependencies for the standalone desktop bundles.
+pyinstaller>=6.10,<7

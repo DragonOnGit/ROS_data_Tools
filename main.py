@@ -2,7 +2,7 @@
 """
 ROS Bag文件数据处理与可视化系统 - 主程序
 功能：提供图形用户界面，整合所有功能模块
-版本：4.0.0 - CSV磁盘缓存 + 点云坐标转换
+版本：4.0-alpha - CSV磁盘缓存 + 点云坐标转换
 """
 
 import sys
@@ -20,13 +20,14 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QMessageBox, QSplitter, QProgressBar, QStatusBar,
                              QAction, QMenu, QMenuBar, QDialog, QLineEdit,
                              QScrollArea, QCheckBox, QSlider, QTableWidget,
-                             QTableWidgetItem, QHeaderView, QAbstractItemView,
+                             QTableWidgetItem, QTableView, QHeaderView, QAbstractItemView,
                              QToolBar, QStyle)
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QObject, QSettings, QUrl
+from PyQt5.QtCore import (Qt, QAbstractTableModel, QModelIndex, QThread,
+                          pyqtSignal, QObject, QSettings, QTimer, QUrl)
 from PyQt5.QtGui import QIcon, QFont, QTextCursor
 from PyQt5.QtGui import QDesktopServices
 
-from bag_parser import BagParser, TopicInfo, PoseData
+from bag_parser import AVAILABLE_BACKENDS, BagParser, TopicInfo, PoseData
 from data_visualizer import DataVisualizer
 from filter_processor import FilterProcessor, FilterConfig
 from octree_map import OctreeMap, OctreeConfig
@@ -34,7 +35,11 @@ from octree_visualizer import OctreeVisualizer
 from occupancy_grid import OccupancyGridMap, OccupancyGridConfig, CoordinateTransformer, TrajectoryOverlay
 from coordinate_transform import (ManualTransformRule, PointCloudTransformer,
                                   TransformGraph)
-from trajectory_io import TrajectoryXmlError, load_reference_trajectory_xml
+from trajectory_io import (
+    TrajectoryXmlError, adjust_pose_timestamps, interpolate_pose_position,
+    load_reference_trajectory_xml,
+)
+from version import __version__
 
 import matplotlib
 matplotlib.use('Qt5Agg')
@@ -56,6 +61,7 @@ POSE_MSG_TYPES = {
     'geometry_msgs/Vector3Stamped', 'sensor_msgs/Imu',
 }
 MAPPING_MSG_TYPES = {'sensor_msgs/PointCloud2'}
+APP_LOGO_PATH = Path(__file__).resolve().parent / "assets" / "app_logo.png"
 
 
 class ConsoleSignaler(QObject):
@@ -148,10 +154,133 @@ class PointCloudTransformThread(QThread):
             self.error_occurred.emit(str(exc))
 
 
+class ReferenceTimeTableModel(QAbstractTableModel):
+    """Memory-efficient editable model for per-point reference timing."""
+
+    adjustments_changed = pyqtSignal()
+    validation_error = pyqtSignal(str)
+    HEADERS = ("点", "原始t(s)", "微调(s)", "对齐t(s)", "X", "Y", "Z")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.pose_data = None
+        self.offsets = np.array([], dtype=float)
+        self.bag_start = 0.0
+        self.relative_to_bag = False
+        self.global_offset = 0.0
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() or self.pose_data is None else len(self.pose_data.x)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
+            return self.HEADERS[section]
+        return super().headerData(section, orientation, role)
+
+    def _base_relative_times(self):
+        if self.pose_data is None:
+            return np.array([], dtype=float)
+        values = np.asarray(self.pose_data.timestamp, dtype=float)
+        return values if self.relative_to_bag else values - self.bag_start
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or self.pose_data is None:
+            return None
+        row, column = index.row(), index.column()
+        base = self._base_relative_times()[row]
+        values = (
+            row, base, self.offsets[row],
+            base + self.offsets[row] - self.global_offset,
+            self.pose_data.x[row], self.pose_data.y[row], self.pose_data.z[row],
+        )
+        if role == Qt.EditRole and column == 2:
+            return float(values[column])
+        if role == Qt.DisplayRole:
+            return str(values[column]) if column == 0 else f"{float(values[column]):.6f}"
+        if role == Qt.TextAlignmentRole:
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        return None
+
+    def flags(self, index):
+        flags = super().flags(index)
+        return flags | Qt.ItemIsEditable if index.isValid() and index.column() == 2 else flags
+
+    def setData(self, index, value, role=Qt.EditRole):
+        if role != Qt.EditRole or not index.isValid() or index.column() != 2:
+            return False
+        try:
+            adjustment = float(value)
+        except (TypeError, ValueError):
+            self.validation_error.emit("时间微调必须是有效数字")
+            return False
+        if not np.isfinite(adjustment):
+            self.validation_error.emit("时间微调必须为有限数值")
+            return False
+        candidate = self.offsets.copy()
+        candidate[index.row()] = adjustment
+        adjusted = self._base_relative_times() + candidate
+        if len(adjusted) > 1 and np.any(np.diff(adjusted) < 0):
+            self.validation_error.emit("微调后各点时间必须保持非递减")
+            return False
+        self.offsets = candidate
+        self.dataChanged.emit(index, index, [Qt.DisplayRole, Qt.EditRole])
+        aligned = self.index(index.row(), 3)
+        self.dataChanged.emit(aligned, aligned, [Qt.DisplayRole])
+        self.adjustments_changed.emit()
+        return True
+
+    def set_reference(self, pose_data, bag_start, relative_to_bag, offsets=None):
+        self.beginResetModel()
+        self.pose_data = pose_data
+        self.bag_start = float(bag_start)
+        self.relative_to_bag = bool(relative_to_bag)
+        count = len(pose_data.x) if pose_data is not None else 0
+        if offsets is not None and len(offsets) == count:
+            self.offsets = np.asarray(offsets, dtype=float).copy()
+        else:
+            self.offsets = np.zeros(count, dtype=float)
+        self.endResetModel()
+
+    def set_global_offset(self, offset):
+        self.global_offset = float(offset)
+        if self.rowCount() > 0:
+            self.dataChanged.emit(self.index(0, 3), self.index(self.rowCount() - 1, 3),
+                                  [Qt.DisplayRole])
+
+    def reset_rows(self, rows):
+        valid_rows = sorted({row for row in rows if 0 <= row < self.rowCount()})
+        if not valid_rows:
+            return
+        self.offsets[valid_rows] = 0.0
+        for row in valid_rows:
+            self.dataChanged.emit(self.index(row, 2), self.index(row, 3),
+                                  [Qt.DisplayRole, Qt.EditRole])
+        self.adjustments_changed.emit()
+
+    def reset_all(self):
+        if self.rowCount() == 0:
+            return
+        self.offsets.fill(0.0)
+        self.dataChanged.emit(self.index(0, 2), self.index(self.rowCount() - 1, 3),
+                              [Qt.DisplayRole, Qt.EditRole])
+        self.adjustments_changed.emit()
+
+    def adjusted_pose_data(self):
+        if self.pose_data is None:
+            return None
+        return adjust_pose_timestamps(
+            self.pose_data, self.offsets, self.bag_start, self.relative_to_bag)
+
+
 class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
+        if APP_LOGO_PATH.is_file():
+            self.setWindowIcon(QIcon(str(APP_LOGO_PATH)))
         self.parser = None
         self.visualizer = DataVisualizer()
         self.filter_processor = FilterProcessor()
@@ -165,7 +294,11 @@ class MainWindow(QMainWindow):
         self.coord_transformer = CoordinateTransformer(flip_x=True, flip_y=True)
         self._actual_traj_xy = None
         self._expected_traj_xy = None
+        self._actual_traj_xyz = None
+        self._reference_traj_xyz = None
+        self._reference_current_xyz = None
         self._reference_xml_data = None
+        self._reference_model_identity = None
         self.reference_xml_path = ""
         self._gt_time_range = (0.0, 0.0)
         self._gt_timestamps = None
@@ -176,6 +309,11 @@ class MainWindow(QMainWindow):
         self.force_rebuild_cache = False
         self._thread = None
         self._transform_thread = None
+        self._last_pose_plot_kind = None
+        self._time_refresh_timer = QTimer(self)
+        self._time_refresh_timer.setSingleShot(True)
+        self._time_refresh_timer.setInterval(80)
+        self._time_refresh_timer.timeout.connect(self._refresh_time_dependent_views)
 
         self.plot_canvas = None
         self._plot_toolbar = None
@@ -191,7 +329,7 @@ class MainWindow(QMainWindow):
         self._topic_buttons_pose = []
         self._topic_buttons_map = []
 
-        self.setWindowTitle("ROS Data Tools 4.0")
+        self.setWindowTitle(f"ROS Data Tools {__version__}")
         self.setGeometry(100, 100, 1500, 900)
         self.setMinimumSize(1200, 700)
         self._setup_ui()
@@ -296,6 +434,70 @@ class MainWindow(QMainWindow):
         self.pose_btn_layout.addWidget(lbl)
         tl.addWidget(self.pose_btn_container)
         lay.addWidget(tg)
+
+        rg = QGroupBox("参考轨迹读取与逐点时间对齐")
+        rl = QFormLayout(rg)
+        self.combo_pose_reference_source = QComboBox()
+        self.combo_pose_reference_source.addItem("指定话题", "topic")
+        self.combo_pose_reference_source.addItem("XML文件", "xml")
+        self.combo_pose_reference_source.currentIndexChanged.connect(
+            self._on_pose_reference_source_changed)
+        rl.addRow("参考轨迹来源:", self.combo_pose_reference_source)
+        self.combo_pose_reference_topic = QComboBox()
+        self.combo_pose_reference_topic.currentIndexChanged.connect(
+            self._on_pose_reference_topic_changed)
+        rl.addRow("参考轨迹话题:", self.combo_pose_reference_topic)
+        pose_xml_line = QHBoxLayout()
+        self.edit_pose_reference_xml = QLineEdit()
+        self.edit_pose_reference_xml.setReadOnly(True)
+        self.edit_pose_reference_xml.setPlaceholderText("未选择XML文件")
+        pose_xml_line.addWidget(self.edit_pose_reference_xml)
+        self.btn_pose_reference_xml = QPushButton("选择...")
+        self.btn_pose_reference_xml.clicked.connect(self._choose_pose_reference_xml)
+        pose_xml_line.addWidget(self.btn_pose_reference_xml)
+        rl.addRow("参考轨迹XML:", pose_xml_line)
+        self.dspin_pose_reference_time_offset = QDoubleSpinBox()
+        self.dspin_pose_reference_time_offset.setRange(-1000000.0, 1000000.0)
+        self.dspin_pose_reference_time_offset.setDecimals(3)
+        self.dspin_pose_reference_time_offset.setSingleStep(0.1)
+        self.dspin_pose_reference_time_offset.setSuffix(" s")
+        self.dspin_pose_reference_time_offset.valueChanged.connect(
+            self._on_pose_reference_offset_changed)
+        rl.addRow("全局时间偏移:", self.dspin_pose_reference_time_offset)
+        self.chk_pose_show_reference_curve = QCheckBox("在位姿数据曲线中显示参考轨迹")
+        self.chk_pose_show_reference_curve.setChecked(True)
+        self.chk_pose_show_reference_curve.toggled.connect(
+            self._on_pose_reference_curve_toggle)
+        rl.addRow(self.chk_pose_show_reference_curve)
+        self.lbl_pose_reference_status = QLabel("尚未读取参考轨迹")
+        self.lbl_pose_reference_status.setWordWrap(True)
+        self.lbl_pose_reference_status.setStyleSheet("color:#666;font-size:9px;")
+        rl.addRow("状态:", self.lbl_pose_reference_status)
+        self.reference_time_model = ReferenceTimeTableModel(self)
+        self.reference_time_model.adjustments_changed.connect(
+            self._on_reference_point_times_changed)
+        self.reference_time_model.validation_error.connect(
+            self._on_reference_time_validation_error)
+        self.table_reference_times = QTableView()
+        self.table_reference_times.setModel(self.reference_time_model)
+        self.table_reference_times.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table_reference_times.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table_reference_times.setAlternatingRowColors(True)
+        self.table_reference_times.setMinimumHeight(220)
+        self.table_reference_times.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeToContents)
+        self.table_reference_times.horizontalHeader().setSectionResizeMode(
+            3, QHeaderView.Stretch)
+        rl.addRow(self.table_reference_times)
+        reset_line = QHBoxLayout()
+        btn_reset_selected = QPushButton("重置选中点")
+        btn_reset_selected.clicked.connect(self._reset_selected_reference_times)
+        reset_line.addWidget(btn_reset_selected)
+        btn_reset_all = QPushButton("重置全部微调")
+        btn_reset_all.clicked.connect(self._reset_all_reference_times)
+        reset_line.addWidget(btn_reset_all)
+        rl.addRow(reset_line)
+        lay.addWidget(rg)
 
         pipe_g = QGroupBox("📏 管道范围设置")
         pipe_l = QFormLayout(pipe_g)
@@ -587,10 +789,22 @@ class MainWindow(QMainWindow):
         self.btn_reference_xml.clicked.connect(self._choose_reference_xml)
         xml_line.addWidget(self.btn_reference_xml)
         reference_form.addRow("参考轨迹XML:", xml_line)
+        self.dspin_reference_time_offset = QDoubleSpinBox()
+        self.dspin_reference_time_offset.setRange(-1000000.0, 1000000.0)
+        self.dspin_reference_time_offset.setDecimals(3)
+        self.dspin_reference_time_offset.setSingleStep(0.1)
+        self.dspin_reference_time_offset.setSuffix(" s")
+        self.dspin_reference_time_offset.valueChanged.connect(
+            self._on_reference_time_offset_changed)
+        reference_form.addRow("参考时间偏移:", self.dspin_reference_time_offset)
         self.lbl_reference_status = QLabel("参考轨迹尚未加载")
         self.lbl_reference_status.setWordWrap(True)
         self.lbl_reference_status.setStyleSheet("color:#666;font-size:9px;")
         reference_form.addRow("状态:", self.lbl_reference_status)
+        self.lbl_reference_time_status = QLabel("参考时间位置尚未计算")
+        self.lbl_reference_time_status.setWordWrap(True)
+        self.lbl_reference_time_status.setStyleSheet("color:#666;font-size:9px;")
+        reference_form.addRow("时间位置:", self.lbl_reference_time_status)
         tl_ctrl.addLayout(reference_form)
         self.chk_traj_all = QCheckBox("全局轨迹显示总开关")
         self.chk_traj_all.setChecked(True)
@@ -1144,6 +1358,14 @@ class MainWindow(QMainWindow):
             if candidates:
                 self.combo_reference_topic.setCurrentIndex(pose_topics.index(candidates[0]))
         self.combo_reference_topic.blockSignals(False)
+        self.combo_pose_reference_topic.blockSignals(True)
+        self.combo_pose_reference_topic.clear()
+        for topic in pose_topics:
+            self.combo_pose_reference_topic.addItem(topic, topic)
+        if self.combo_reference_topic.currentData() in pose_topics:
+            self.combo_pose_reference_topic.setCurrentIndex(
+                pose_topics.index(self.combo_reference_topic.currentData()))
+        self.combo_pose_reference_topic.blockSignals(False)
         self._on_local_alignment_changed()
         self._update_time_range()
         self._on_reference_source_changed()
@@ -1155,11 +1377,23 @@ class MainWindow(QMainWindow):
         self.combo_reference_topic.setEnabled(not is_xml)
         self.edit_reference_xml.setEnabled(is_xml)
         self.btn_reference_xml.setEnabled(is_xml)
+        self.combo_pose_reference_source.blockSignals(True)
+        self.combo_pose_reference_source.setCurrentIndex(
+            max(0, self.combo_pose_reference_source.findData(source)))
+        self.combo_pose_reference_source.blockSignals(False)
+        self.combo_pose_reference_topic.setEnabled(not is_xml)
+        self.edit_pose_reference_xml.setEnabled(is_xml)
+        self.btn_pose_reference_xml.setEnabled(is_xml)
         self.settings.setValue("reference_source", source)
         self._load_reference_data(show_error=False)
 
     def _on_reference_topic_changed(self, *_args):
         topic = self.combo_reference_topic.currentData() or ""
+        self.combo_pose_reference_topic.blockSignals(True)
+        index = self.combo_pose_reference_topic.findData(topic)
+        if index >= 0:
+            self.combo_pose_reference_topic.setCurrentIndex(index)
+        self.combo_pose_reference_topic.blockSignals(False)
         self.settings.setValue("reference_topic", topic)
         if self.combo_reference_source.currentData() == "topic":
             self._load_reference_data(show_error=False)
@@ -1172,8 +1406,110 @@ class MainWindow(QMainWindow):
             return
         self.reference_xml_path = path
         self.edit_reference_xml.setText(path)
+        self.edit_pose_reference_xml.setText(path)
         self.settings.setValue("reference_xml_path", path)
         self._load_reference_data(show_error=True)
+
+    def _on_pose_reference_source_changed(self, *_args):
+        source = self.combo_pose_reference_source.currentData() or "topic"
+        index = self.combo_reference_source.findData(source)
+        if index >= 0 and self.combo_reference_source.currentIndex() != index:
+            self.combo_reference_source.setCurrentIndex(index)
+        else:
+            self._on_reference_source_changed()
+
+    def _on_pose_reference_topic_changed(self, *_args):
+        topic = self.combo_pose_reference_topic.currentData()
+        index = self.combo_reference_topic.findData(topic)
+        if index >= 0 and self.combo_reference_topic.currentIndex() != index:
+            self.combo_reference_topic.setCurrentIndex(index)
+
+    def _choose_pose_reference_xml(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择参考轨迹 XML", self.reference_xml_path or "",
+            "XML文件 (*.xml);;所有文件 (*)")
+        if not path:
+            return
+        self.reference_xml_path = path
+        self.edit_reference_xml.setText(path)
+        self.edit_pose_reference_xml.setText(path)
+        self.settings.setValue("reference_xml_path", path)
+        source_index = self.combo_reference_source.findData("xml")
+        if source_index >= 0:
+            self.combo_reference_source.setCurrentIndex(source_index)
+        self._load_reference_data(show_error=True)
+
+    def _on_pose_reference_offset_changed(self, value):
+        if abs(self.dspin_reference_time_offset.value() - value) > 1e-12:
+            self.dspin_reference_time_offset.setValue(value)
+
+    def _on_pose_reference_curve_toggle(self, *_args):
+        self._save_traj_settings()
+        if self.plot_canvas is not None and self._last_pose_plot_kind == "position":
+            self.plot_position()
+
+    def _on_reference_point_times_changed(self):
+        self.lbl_pose_reference_status.setStyleSheet("color:#2e7d32;font-size:9px;")
+        self.lbl_pose_reference_status.setText(
+            f"已加载 {self.reference_time_model.rowCount()} 点；逐点时间微调已生效")
+        self._schedule_time_refresh()
+        if self.plot_canvas is not None and self._last_pose_plot_kind == "position":
+            self.plot_position()
+
+    def _on_reference_time_validation_error(self, message):
+        self.lbl_pose_reference_status.setStyleSheet("color:#c62828;font-size:9px;")
+        self.lbl_pose_reference_status.setText(message)
+
+    def _reset_selected_reference_times(self):
+        rows = [index.row() for index in self.table_reference_times.selectionModel().selectedRows()]
+        self.reference_time_model.reset_rows(rows)
+
+    def _reset_all_reference_times(self):
+        self.reference_time_model.reset_all()
+
+    def _on_reference_time_offset_changed(self, *_args):
+        value = self.dspin_reference_time_offset.value()
+        self.dspin_pose_reference_time_offset.blockSignals(True)
+        self.dspin_pose_reference_time_offset.setValue(value)
+        self.dspin_pose_reference_time_offset.blockSignals(False)
+        self.reference_time_model.set_global_offset(value)
+        self._save_traj_settings()
+        self._schedule_time_refresh()
+        if self.plot_canvas is not None and self._last_pose_plot_kind == "position":
+            self.plot_position()
+
+    def _schedule_time_refresh(self):
+        if hasattr(self, '_time_refresh_timer'):
+            self._time_refresh_timer.start()
+
+    def _get_bag_start_time(self):
+        if not self.parser:
+            return 0.0
+        starts = [info.start_time for info in self.parser.topics_info.values()
+                  if info.message_count > 0 and np.isfinite(info.start_time)]
+        return float(min(starts)) if starts else 0.0
+
+    def _update_reference_time_model(self, pose_data=None, clear=False):
+        data = None if clear else (
+            pose_data if pose_data is not None else self._get_reference_pose_data())
+        source = self.combo_reference_source.currentData() or "topic"
+        identity = (source, self.reference_xml_path if source == "xml"
+                    else self.combo_reference_topic.currentData())
+        previous_offsets = None
+        if identity == self._reference_model_identity:
+            previous_offsets = self.reference_time_model.offsets
+        self._reference_model_identity = identity if data is not None else None
+        self.reference_time_model.set_reference(
+            data, self._get_bag_start_time(), source == "xml", previous_offsets)
+        self.reference_time_model.set_global_offset(
+            self.dspin_reference_time_offset.value())
+        if data is None:
+            self.lbl_pose_reference_status.setText("尚未读取参考轨迹")
+            self.lbl_pose_reference_status.setStyleSheet("color:#666;font-size:9px;")
+        else:
+            self.lbl_pose_reference_status.setText(
+                f"已读取 {len(data.x)} 点；可编辑“微调(s)”列")
+            self.lbl_pose_reference_status.setStyleSheet("color:#2e7d32;font-size:9px;")
 
     def _load_reference_data(self, show_error=False):
         """Load the selected reference source and clear stale data on error."""
@@ -1184,9 +1520,8 @@ class MainWindow(QMainWindow):
             if not path:
                 self.lbl_reference_status.setText("未选择XML文件")
                 self._expected_traj_xy = None
-                if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
-                   (self.local_ogm is not None and self.local_ogm.grid is not None):
-                    self._refresh_ogm_display()
+                self._update_reference_time_model(clear=True)
+                self._schedule_time_refresh()
                 return
             try:
                 self._reference_xml_data = load_reference_trajectory_xml(path)
@@ -1196,9 +1531,8 @@ class MainWindow(QMainWindow):
                 if show_error:
                     QMessageBox.critical(self, "参考轨迹XML无效", str(exc), QMessageBox.Ok)
                 self._expected_traj_xy = None
-                if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
-                   (self.local_ogm is not None and self.local_ogm.grid is not None):
-                    self._refresh_ogm_display()
+                self._update_reference_time_model(clear=True)
+                self._schedule_time_refresh()
                 return
             self.lbl_reference_status.setStyleSheet("color:#2e7d32;font-size:9px;")
             self.lbl_reference_status.setText(
@@ -1208,9 +1542,8 @@ class MainWindow(QMainWindow):
             if not topic or not self.parser:
                 self.lbl_reference_status.setText("未选择参考轨迹话题")
                 self._expected_traj_xy = None
-                if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
-                   (self.local_ogm is not None and self.local_ogm.grid is not None):
-                    self._refresh_ogm_display()
+                self._update_reference_time_model(clear=True)
+                self._schedule_time_refresh()
                 return
             try:
                 data = self.current_pose_data.get(topic)
@@ -1226,13 +1559,12 @@ class MainWindow(QMainWindow):
                 self.lbl_reference_status.setStyleSheet("color:#c62828;font-size:9px;")
                 self.lbl_reference_status.setText(f"加载失败: {exc}")
                 self._expected_traj_xy = None
-                if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
-                   (self.local_ogm is not None and self.local_ogm.grid is not None):
-                    self._refresh_ogm_display()
+                self._update_reference_time_model(clear=True)
+                self._schedule_time_refresh()
                 return
-        if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
-           (self.local_ogm is not None and self.local_ogm.grid is not None):
-            self._refresh_ogm_display()
+        self._update_reference_time_model(
+            self._reference_xml_data if source == "xml" else data)
+        self._schedule_time_refresh()
 
     def _get_local_traj_topic(self):
         if hasattr(self, 'combo_local_traj_topic'):
@@ -1304,6 +1636,7 @@ class MainWindow(QMainWindow):
                 f"{self.dspin_local_offset_y.value():.2f})")
             self.lbl_local_alignment_status.setText(
                 "对齐参数已更新；重新生成局部地图或刷新轨迹显示即可生效")
+        self._schedule_time_refresh()
 
     def _sync_rule_source(self):
         if not self.parser:
@@ -1479,6 +1812,9 @@ class MainWindow(QMainWindow):
         self._drone_altitude = None
         self._actual_traj_xy = None
         self._expected_traj_xy = None
+        self._actual_traj_xyz = None
+        self._reference_traj_xyz = None
+        self._reference_current_xyz = None
         self._clear_canvas(self.tab_oct_lay, 'canvas_octree', '_toolbar_octree', self.lbl_oct_ph)
         self._clear_canvas(self.tab_ogm_lay, 'canvas_ogm', '_toolbar_ogm', self.lbl_ogm_ph)
         self.lbl_gt_pos.setText("未获取")
@@ -1510,6 +1846,11 @@ class MainWindow(QMainWindow):
         self.octree_map = None; self.octree_visualizer = None
         self.global_ogm = None; self.local_ogm = None; self._drone_altitude = None
         self._actual_traj_xy = None; self._expected_traj_xy = None
+        self._actual_traj_xyz = None; self._reference_traj_xyz = None
+        self._reference_current_xyz = None
+        self._reference_xml_data = None
+        self._reference_model_identity = None
+        self.reference_time_model.set_reference(None, 0.0, False)
         self.lbl_file.setText(f"正在加载:\n{path}")
         self.progress_bar.setVisible(True); self.progress_bar.setRange(0, 0)
         self._thread = BagLoadingThread(
@@ -1708,6 +2049,7 @@ class MainWindow(QMainWindow):
 
     def plot_position(self):
         if not self.current_pose_data: self._no_data(); return
+        self._last_pose_plot_kind = "position"
         mode = self._get_display_mode()
         try:
             show_f = mode in ('filtered', 'both')
@@ -1719,8 +2061,55 @@ class MainWindow(QMainWindow):
                     for l in lines:
                         l.set_visible(False)
             self._draw_pipe_on_position(fig)
+            self._draw_reference_on_position(fig)
             self._show_fig(fig, "位置曲线")
         except Exception as e: QMessageBox.critical(self, "错误", str(e), QMessageBox.Ok)
+
+    def _draw_reference_on_position(self, fig):
+        if not self.chk_pose_show_reference_curve.isChecked():
+            return
+        reference = self._get_adjusted_reference_pose_data()
+        if reference is None or len(reference.x) == 0:
+            return
+        actual_topic = self._get_local_traj_topic()
+        actual = self.current_pose_data.get(actual_topic)
+        if actual is None or len(actual.timestamp) == 0:
+            actual = next((data for data in self.current_pose_data.values()
+                           if len(data.timestamp) > 0), None)
+        if actual is None:
+            return
+        axes = fig.get_axes()
+        if len(axes) < 3:
+            return
+        global_offset = self.dspin_reference_time_offset.value()
+        display_time = (np.asarray(reference.timestamp, dtype=float) -
+                        float(actual.timestamp[0]) - global_offset)
+        source_label = ("XML参考轨迹" if
+                        (self.combo_reference_source.currentData() or "topic") == "xml"
+                        else "话题参考轨迹")
+        values = (reference.x, reference.y, reference.z)
+        xml_source = (self.combo_reference_source.currentData() or "topic") == "xml"
+        for index, (ax, coordinates) in enumerate(zip(axes[:3], values)):
+            ax.plot(display_time, coordinates, color='red', linestyle='--',
+                    linewidth=1.8, alpha=0.9,
+                    label=source_label if index == 0 else '参考轨迹')
+            if xml_source:
+                ax.scatter(display_time, coordinates, color='red', marker='o', s=18,
+                           alpha=0.85, zorder=15,
+                           label='XML指定点' if index == 0 else None)
+        query_time = self.spin_time_point.value() + global_offset
+        current = interpolate_pose_position(reference, query_time)
+        if current is not None:
+            marker_time = self.spin_time_point.value() - float(actual.timestamp[0])
+            for index, (ax, coordinate) in enumerate(zip(axes[:3], current)):
+                ax.scatter(marker_time, coordinate, color='red', marker='D', s=45,
+                           edgecolors='black', linewidths=0.8, zorder=20,
+                           label='参考当前位置' if index == 0 else None)
+        for ax in axes[:3]:
+            handles, _ = ax.get_legend_handles_labels()
+            if handles:
+                ax.legend(loc='upper right', fontsize=8)
+        fig.tight_layout()
 
     def _draw_pipe_on_position(self, fig):
         """在位置曲线图中叠加管道范围
@@ -1781,6 +2170,7 @@ class MainWindow(QMainWindow):
 
     def plot_orientation(self):
         if not self.current_pose_data: self._no_data(); return
+        self._last_pose_plot_kind = "orientation"
         mode = self._get_display_mode()
         try:
             show_f = mode in ('filtered', 'both')
@@ -1793,16 +2183,114 @@ class MainWindow(QMainWindow):
             self._show_fig(fig, "姿态曲线")
         except Exception as e: QMessageBox.critical(self, "错误", str(e), QMessageBox.Ok)
 
+    def _comparison_excluded_topics(self):
+        excluded = {self._get_local_traj_topic()}
+        if (self.combo_reference_source.currentData() or "topic") == "topic":
+            excluded.add(self.combo_reference_topic.currentData())
+        return excluded
+
+    def _comparison_base_topics(self):
+        excluded = self._comparison_excluded_topics()
+        return [topic for topic in self.visualizer.pose_data_dict
+                if topic not in excluded]
+
+    def _filtered_actual_xyz(self):
+        topic = self._get_local_traj_topic()
+        data = self.filtered_pose_data.get(topic)
+        if data is None or len(data.x) == 0:
+            return None
+        mask = np.asarray(data.timestamp) <= self.spin_time_point.value()
+        if not np.any(mask):
+            return None
+        raw = np.column_stack([data.x[mask], data.y[mask], data.z[mask]])
+        return self.coord_transformer.transform_trajectory(raw)
+
+    def _draw_trajectory_comparison_2d(self, fig, mode):
+        self._extract_trajectory_data()
+        axes = fig.get_axes()
+        if not axes:
+            return
+        ax = axes[0]
+        show_all = self.chk_traj_all.isChecked()
+        if (show_all and self.chk_traj_actual.isChecked() and
+                self._actual_traj_xyz is not None):
+            if mode in ('raw', 'both'):
+                ax.plot(self._actual_traj_xyz[:, 0], self._actual_traj_xyz[:, 1],
+                        'b-', linewidth=2.0, label='实际轨迹', zorder=20)
+            if mode in ('filtered', 'both'):
+                filtered = self._filtered_actual_xyz()
+                if filtered is not None:
+                    ax.plot(filtered[:, 0], filtered[:, 1], color='#1976D2',
+                            linestyle=':', linewidth=1.5,
+                            label='实际轨迹（滤波）', zorder=19)
+        if (self.chk_show_current_position.isChecked() and
+                self._actual_traj_xyz is not None):
+            point = self._actual_traj_xyz[-1]
+            ax.scatter(point[0], point[1], marker='^', s=85, color='blue',
+                       edgecolors='black', linewidths=1.2,
+                       label='无人机当前位置', zorder=24)
+        if (show_all and self.chk_traj_expected.isChecked() and
+                self._reference_traj_xyz is not None):
+            ax.plot(self._reference_traj_xyz[:, 0], self._reference_traj_xyz[:, 1],
+                    'r--', linewidth=2.0, label='参考轨迹', zorder=20)
+            if self._reference_current_xyz is not None:
+                point = self._reference_current_xyz
+                ax.scatter(point[0], point[1], marker='D', s=75, color='red',
+                           edgecolors='black', linewidths=1.2,
+                           label='参考当前位置', zorder=25)
+        ax.relim()
+        ax.autoscale_view()
+        ax.set_aspect('equal', adjustable='box')
+        handles, _ = ax.get_legend_handles_labels()
+        if handles:
+            ax.legend(loc='best', fontsize=9)
+        fig.tight_layout()
+
+    def _draw_trajectory_comparison_3d(self, ax, mode):
+        self._extract_trajectory_data()
+        show_all = self.chk_traj_all.isChecked()
+        if (show_all and self.chk_traj_actual.isChecked() and
+                self._actual_traj_xyz is not None):
+            if mode in ('raw', 'both'):
+                ax.plot(*self._actual_traj_xyz.T, color='blue', linestyle='-',
+                        linewidth=2.0, label='实际轨迹', zorder=20)
+            if mode in ('filtered', 'both'):
+                filtered = self._filtered_actual_xyz()
+                if filtered is not None:
+                    ax.plot(*filtered.T, color='#1976D2', linestyle=':',
+                            linewidth=1.5, label='实际轨迹（滤波）', zorder=19)
+        if (self.chk_show_current_position.isChecked() and
+                self._actual_traj_xyz is not None):
+            point = self._actual_traj_xyz[-1]
+            ax.scatter([point[0]], [point[1]], [point[2]], marker='^', s=85,
+                       color='blue', edgecolors='black', linewidths=1.2,
+                       label='无人机当前位置', zorder=24)
+        if (show_all and self.chk_traj_expected.isChecked() and
+                self._reference_traj_xyz is not None):
+            ax.plot(*self._reference_traj_xyz.T, color='red', linestyle='--',
+                    linewidth=2.0, label='参考轨迹', zorder=20)
+            if self._reference_current_xyz is not None:
+                point = self._reference_current_xyz
+                ax.scatter([point[0]], [point[1]], [point[2]], marker='D', s=75,
+                           color='red', edgecolors='black', linewidths=1.2,
+                           label='参考当前位置', zorder=25)
+
     def plot_2d(self):
-        if not self.current_pose_data: self._no_data(); return
+        if not self.current_pose_data and not self._ensure_gt_data():
+            self._no_data(); return
         mode = self._get_display_mode()
         try:
             show_f = mode in ('filtered', 'both')
-            self._show_fig(self.visualizer.plot_2d_trajectory(show_filtered=show_f), "2D轨迹")
+            fig = self.visualizer.plot_2d_trajectory(
+                topics=self._comparison_base_topics(), show_filtered=show_f)
+            self._draw_trajectory_comparison_2d(fig, mode)
+            self._last_pose_plot_kind = "2d"
+            self._show_fig(fig, "2D轨迹")
         except Exception as e: QMessageBox.critical(self, "错误", str(e), QMessageBox.Ok)
 
     def plot_3d(self):
-        if not self.current_pose_data: self._no_data(); return
+        if not self.current_pose_data and not self._ensure_gt_data():
+            self._no_data(); return
         try:
             from mpl_toolkits.mplot3d import Axes3D
             from mpl_toolkits.mplot3d.art3d import Poly3DCollection
@@ -1812,7 +2300,10 @@ class MainWindow(QMainWindow):
             ax = fig.add_subplot(111, projection='3d')
             colors = ['b','g','r','c','m','y','k','orange','purple']
             mode = self._get_display_mode()
+            excluded = self._comparison_excluded_topics()
             for i, (tn, pd) in enumerate(self.current_pose_data.items()):
+                if tn in excluded:
+                    continue
                 c = colors[i%len(colors)]
                 if len(pd.x) > 0:
                     if mode in ('raw', 'both'):
@@ -1823,6 +2314,8 @@ class MainWindow(QMainWindow):
                             ax.plot(fp.x, fp.y, fp.z, color=c, ls='--', label=f'{tn}(滤波)', lw=1.5, alpha=0.8)
                     ax.scatter([pd.x[0]],[pd.y[0]],[pd.z[0]],color=c,marker='o',s=100,zorder=5,edgecolors='k')
                     ax.scatter([pd.x[-1]],[pd.y[-1]],[pd.z[-1]],color=c,marker='s',s=100,zorder=5,edgecolors='k')
+
+            self._draw_trajectory_comparison_3d(ax, mode)
             
             if self.chk_pipe_show.isChecked() and (self._pipe_upper_data is not None or self._pipe_lower_data is not None):
                 self._draw_3d_pipe(ax)
@@ -1878,6 +2371,7 @@ class MainWindow(QMainWindow):
 
     def plot_dashboard(self):
         if not self.current_pose_data: self._no_data(); return
+        self._last_pose_plot_kind = "dashboard"
         try: self._show_fig(self.visualizer.create_dashboard(), "仪表板")
         except Exception as e: QMessageBox.critical(self, "错误", str(e), QMessageBox.Ok)
 
@@ -2059,6 +2553,7 @@ class MainWindow(QMainWindow):
         self.spin_time_point.setValue(t_point)
         self.spin_time_point.blockSignals(False)
         self._update_position_display(t_point)
+        self._schedule_time_refresh()
 
     def _on_time_spin_changed(self, value):
         if self._gt_time_range[1] <= self._gt_time_range[0]:
@@ -2069,6 +2564,7 @@ class MainWindow(QMainWindow):
         self.slider_time.setValue(int(np.clip(ratio * 1000, 0, 1000)))
         self.slider_time.blockSignals(False)
         self._update_position_display(value)
+        self._schedule_time_refresh()
 
     def _update_position_display(self, t_point):
         """根据时间点更新无人机位置和高度显示"""
@@ -2084,6 +2580,82 @@ class MainWindow(QMainWindow):
         pos = self.coord_transformer.transform_point(raw)
         self.lbl_gt_pos.setText(f"({pos[0]:.2f}, {pos[1]:.2f})")
 
+    def _refresh_time_dependent_views(self):
+        """Refresh cached trajectory canvases after a debounced time change."""
+        if not hasattr(self, 'tab_widget'):
+            return
+        current_tab = self.tab_widget.currentIndex()
+        has_map = ((self.global_ogm is not None and self.global_ogm.grid is not None) or
+                   (self.local_ogm is not None and self.local_ogm.grid is not None))
+        if has_map:
+            self._refresh_ogm_display()
+        else:
+            self._extract_trajectory_data()
+        if self.plot_canvas is not None:
+            if self._last_pose_plot_kind == "2d":
+                self.plot_2d()
+            elif self._last_pose_plot_kind == "position":
+                self.plot_position()
+        if self.canvas_3d is not None:
+            self.plot_3d()
+        self.tab_widget.setCurrentIndex(current_tab)
+
+    def _get_reference_pose_data(self):
+        if (self.combo_reference_source.currentData() or "topic") == "xml":
+            return self._reference_xml_data
+        topic = self.combo_reference_topic.currentData()
+        if not topic:
+            return None
+        data = self.current_pose_data.get(topic)
+        if data is None and self.parser:
+            try:
+                data = self.parser.extract_pose_data(topic)
+                if data is not None:
+                    self.current_pose_data[topic] = data
+            except Exception as exc:
+                print(f"[WARN] 提取参考轨迹失败: {exc}")
+        return data
+
+    def _get_adjusted_reference_pose_data(self):
+        data = self._get_reference_pose_data()
+        if data is None:
+            return None
+        identity = (
+            self.combo_reference_source.currentData() or "topic",
+            self.reference_xml_path if self.combo_reference_source.currentData() == "xml"
+            else self.combo_reference_topic.currentData(),
+        )
+        if identity != self._reference_model_identity:
+            self._update_reference_time_model(data)
+        return self.reference_time_model.adjusted_pose_data()
+
+    def _reference_query_time(self, actual_time, actual_data):
+        return actual_time + self.dspin_reference_time_offset.value()
+
+    def _update_reference_time_status(self, query_time, reference_data, position):
+        if query_time is None or reference_data is None or len(reference_data.timestamp) == 0:
+            self.lbl_reference_time_status.setText("缺少实际轨迹或参考轨迹时间数据")
+            self.lbl_reference_time_status.setStyleSheet("color:#c62828;font-size:9px;")
+            return
+        bag_start = self._get_bag_start_time()
+        timestamps = np.asarray(reference_data.timestamp, dtype=float) - bag_start
+        timestamps = timestamps[np.isfinite(timestamps)]
+        if len(timestamps) == 0:
+            self.lbl_reference_time_status.setText("参考轨迹没有有效时间戳")
+            self.lbl_reference_time_status.setStyleSheet("color:#c62828;font-size:9px;")
+            return
+        display_query = query_time - bag_start
+        if position is None:
+            self.lbl_reference_time_status.setText(
+                f"参考相对时刻 {display_query:.3f}s 超出范围 "
+                f"[{timestamps.min():.3f}, {timestamps.max():.3f}]s，位置标记已隐藏")
+            self.lbl_reference_time_status.setStyleSheet("color:#ef6c00;font-size:9px;")
+            return
+        self.lbl_reference_time_status.setText(
+            f"参考相对时刻 {display_query:.3f}s | 位置 "
+            f"({position[0]:.3f}, {position[1]:.3f}, {position[2]:.3f})")
+        self.lbl_reference_time_status.setStyleSheet("color:#2e7d32;font-size:9px;")
+
     def _extract_trajectory_data(self):
         """提取实际和参考轨迹数据并应用坐标转换
         
@@ -2092,39 +2664,42 @@ class MainWindow(QMainWindow):
         """
         gt_topic = self._get_local_traj_topic()
         t_point = self.spin_time_point.value()
-        
-        if gt_topic in self.current_pose_data:
-            pd = self.current_pose_data[gt_topic]
-            if len(pd.x) > 0:
-                mask = pd.timestamp <= t_point
-                if np.any(mask):
-                    raw = np.column_stack([pd.x[mask], pd.y[mask]])
-                    self._actual_traj_xy = self.coord_transformer.transform_trajectory(raw)
-                    print(f"[OK] 实际轨迹: {np.sum(mask)}/{len(pd.x)} 点 (t<={t_point:.2f}s)")
-                else:
-                    self._actual_traj_xy = None
-                    print(f"[WARN] 时间点 {t_point:.2f}s 之前无实际轨迹数据")
-        
-        reference_data = self._reference_xml_data
-        reference_topic = self.combo_reference_topic.currentData()
-        if (self.combo_reference_source.currentData() or "topic") == "topic":
-            if reference_topic and self.parser:
-                reference_data = self.current_pose_data.get(reference_topic)
-                if reference_data is None:
-                    try:
-                        reference_data = self.parser.extract_pose_data(reference_topic)
-                        if reference_data is not None:
-                            self.current_pose_data[reference_topic] = reference_data
-                    except Exception as exc:
-                        print(f"[WARN] 提取参考轨迹失败: {exc}")
+        self._actual_traj_xy = None
+        self._actual_traj_xyz = None
+        self._expected_traj_xy = None
+        self._reference_traj_xyz = None
+        self._reference_current_xyz = None
+
+        self._ensure_gt_data()
+        actual_data = self.current_pose_data.get(gt_topic)
+        if actual_data is not None and len(actual_data.x) > 0:
+            mask = np.asarray(actual_data.timestamp) <= t_point
+            if np.any(mask):
+                raw = np.column_stack([
+                    actual_data.x[mask], actual_data.y[mask], actual_data.z[mask]])
+                self._actual_traj_xyz = self.coord_transformer.transform_trajectory(raw)
+                self._actual_traj_xy = self._actual_traj_xyz[:, :2]
+                print(f"[OK] 实际轨迹: {np.sum(mask)}/{len(actual_data.x)} 点 "
+                      f"(t<={t_point:.2f}s)")
             else:
-                reference_data = None
-        if reference_data is not None and len(reference_data.x) > 0:
-            raw = np.column_stack([reference_data.x, reference_data.y])
-            self._expected_traj_xy = self.coord_transformer.transform_trajectory(raw)
+                print(f"[WARN] 时间点 {t_point:.2f}s 之前无实际轨迹数据")
+
+        reference_data = self._get_reference_pose_data()
+        adjusted_reference = self._get_adjusted_reference_pose_data()
+        if reference_data is not None and adjusted_reference is not None and len(reference_data.x) > 0:
+            raw = np.column_stack([reference_data.x, reference_data.y, reference_data.z])
+            self._reference_traj_xyz = self.coord_transformer.transform_trajectory(raw)
+            self._expected_traj_xy = self._reference_traj_xyz[:, :2]
+            query_time = self._reference_query_time(t_point, actual_data)
+            current = (interpolate_pose_position(adjusted_reference, query_time)
+                       if query_time is not None else None)
+            if current is not None:
+                self._reference_current_xyz = self.coord_transformer.transform_point(current)
+            self._update_reference_time_status(
+                query_time, adjusted_reference, self._reference_current_xyz)
             print(f"[OK] 参考轨迹已转换: {len(raw)} 点")
         else:
-            self._expected_traj_xy = None
+            self._update_reference_time_status(None, reference_data, None)
     
     def _build_trajectory_overlay(self) -> TrajectoryOverlay:
         """构建轨迹叠加配置"""
@@ -2136,6 +2711,8 @@ class MainWindow(QMainWindow):
             show_expected=self.chk_traj_expected.isChecked() and self.chk_traj_all.isChecked(),
             show_all=self.chk_traj_all.isChecked(),
             show_current_position=self.chk_show_current_position.isChecked(),
+            expected_current_xy=(self._reference_current_xyz[:2]
+                                 if self._reference_current_xyz is not None else None),
             actual_color=(0, 0, 1.0),
             expected_color=(1.0, 0, 0),
             actual_linewidth=2.0,
@@ -2151,15 +2728,11 @@ class MainWindow(QMainWindow):
     
     def _on_traj_toggle_changed(self):
         self._save_traj_settings()
-        if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
-             (self.local_ogm is not None and self.local_ogm.grid is not None):
-            self._refresh_ogm_display()
+        self._schedule_time_refresh()
 
     def _on_map_display_toggle(self, *_args):
         self._save_traj_settings()
-        if (self.global_ogm is not None and self.global_ogm.grid is not None) or \
-           (self.local_ogm is not None and self.local_ogm.grid is not None):
-            self._refresh_ogm_display()
+        self._schedule_time_refresh()
     
     def _refresh_ogm_display(self):
         """刷新占据网格图显示（应用轨迹设置变更）"""
@@ -2191,6 +2764,8 @@ class MainWindow(QMainWindow):
             "reference_source": self.combo_reference_source.currentData() or "topic",
             "reference_topic": self.combo_reference_topic.currentData() or "",
             "reference_xml_path": self.reference_xml_path,
+            "reference_time_offset": self.dspin_reference_time_offset.value(),
+            "pose_show_reference_curve": self.chk_pose_show_reference_curve.isChecked(),
         }
         for key, value in values.items():
             legacy.setValue(key, value)
@@ -2208,6 +2783,7 @@ class MainWindow(QMainWindow):
             self.chk_traj_all, self.chk_traj_actual, self.chk_traj_expected,
             self.chk_show_current_position, self.chk_show_local_grid,
             self.combo_reference_source, self.edit_reference_xml,
+            self.dspin_reference_time_offset, self.chk_pose_show_reference_curve,
         )
         for widget in widgets:
             widget.blockSignals(True)
@@ -2221,6 +2797,15 @@ class MainWindow(QMainWindow):
             max(0, self.combo_reference_source.findData(source)))
         self.reference_xml_path = value("reference_xml_path", "", str)
         self.edit_reference_xml.setText(self.reference_xml_path)
+        self.edit_pose_reference_xml.setText(self.reference_xml_path)
+        self.dspin_reference_time_offset.setValue(
+            value("reference_time_offset", 0.0, float))
+        self.dspin_pose_reference_time_offset.blockSignals(True)
+        self.dspin_pose_reference_time_offset.setValue(
+            self.dspin_reference_time_offset.value())
+        self.dspin_pose_reference_time_offset.blockSignals(False)
+        self.chk_pose_show_reference_curve.setChecked(
+            value("pose_show_reference_curve", True, bool))
         for widget in widgets:
             widget.blockSignals(False)
         self.chk_traj_actual.setEnabled(self.chk_traj_all.isChecked())
@@ -2339,9 +2924,11 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "保存成功", f"已保存 {n} 个图表", QMessageBox.Ok)
 
     def show_about(self):
+        logo_html = (f'<p><img src="{APP_LOGO_PATH.as_posix()}" width="88" height="88"></p>'
+                     if APP_LOGO_PATH.is_file() else "")
         QMessageBox.about(self, "关于",
-            "<h2>ROS Data Tools</h2>"
-            "<p>版本: 4.0.0</p>"
+            logo_html + "<h2>ROS Data Tools</h2>"
+            f"<p>版本: {__version__}</p>"
             "<ul>"
             "<li>单次流式解析与按话题CSV缓存</li>"
             "<li>TF/TF Static与手动三维点云坐标转换</li>"
@@ -2355,8 +2942,9 @@ class MainWindow(QMainWindow):
 
 
 def main():
-    cli = argparse.ArgumentParser(description="ROS Data Tools 4.0")
+    cli = argparse.ArgumentParser(description=f"ROS Data Tools {__version__}")
     cli.add_argument("-f", "--file", help="启动后加载指定的ROS1 bag文件")
+    cli.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
     args, qt_args = cli.parse_known_args()
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
@@ -2364,11 +2952,20 @@ def main():
     app.setStyle('Fusion')
     app.setOrganizationName("ROSDataTools")
     app.setApplicationName("ROSDataTools")
-    app.setApplicationVersion("4.0.0")
+    app.setApplicationVersion(__version__)
+    if APP_LOGO_PATH.is_file():
+        app.setWindowIcon(QIcon(str(APP_LOGO_PATH)))
+    if args.smoke_test:
+        if "rosbags" not in AVAILABLE_BACKENDS:
+            raise RuntimeError("Packaged rosbags backend is unavailable")
+        if not APP_LOGO_PATH.is_file():
+            raise RuntimeError("Packaged application logo is unavailable")
     window = MainWindow()
     window.show()
     if args.file:
         window.load_bag(args.file)
+    if args.smoke_test:
+        QTimer.singleShot(250, app.quit)
     sys.exit(app.exec_())
 
 

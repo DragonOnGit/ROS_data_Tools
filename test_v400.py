@@ -348,8 +348,34 @@ class TestOccupancyGridRendering(unittest.TestCase):
         for axis in dual.axes[:2]:
             self.assertNotIn("无人机位置", [line.get_label() for line in axis.lines])
 
+    def test_reference_current_marker_is_drawn_in_single_and_dual_views(self):
+        from occupancy_grid import TrajectoryOverlay
+        config = OccupancyGridConfig(resolution=1.0)
+        global_map = OccupancyGridMap(config)
+        local_map = OccupancyGridMap(config)
+        points = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]])
+        global_map.build(points)
+        local_map.build_local(points, np.array([0.0, 0.0]),
+                              sensor_position=np.array([0.0, 0.0]))
+        overlay = TrajectoryOverlay(
+            expected_xy=np.array([[0.0, 0.0], [1.0, 1.0]]),
+            expected_current_xy=np.array([0.5, 0.5]))
+        single = global_map.visualize(trajectory_overlay=overlay)
+        self.assertIn("参考当前位置",
+                      [item.get_label() for item in single.axes[0].collections])
+        dual = local_map.visualize_dual(global_map, trajectory_overlay=overlay)
+        for axis in dual.axes[:2]:
+            self.assertIn("参考当前位置",
+                          [item.get_label() for item in axis.collections])
+
 
 class TestMainWindowUi(unittest.TestCase):
+    SETTING_KEYS = (
+        "reference_source", "reference_topic", "reference_xml_path",
+        "reference_time_offset", "pose_show_reference_curve",
+        "show_current_position", "show_local_grid",
+    )
+
     @classmethod
     def setUpClass(cls):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -363,15 +389,28 @@ class TestMainWindowUi(unittest.TestCase):
         from PyQt5.QtCore import QSettings
         for settings in (QSettings("ROSDataTools", "ROSDataTools"),
                          QSettings("ROSBagAnalyzer", "TrajectorySettings")):
-            for key in ("reference_source", "reference_topic", "reference_xml_path",
-                        "show_current_position", "show_local_grid"):
+            for key in cls.SETTING_KEYS:
                 settings.remove(key)
         cls.window_class = MainWindow
+
+    def setUp(self):
+        self._clear_reference_settings()
+
+    def tearDown(self):
+        self._clear_reference_settings()
+
+    def _clear_reference_settings(self):
+        from PyQt5.QtCore import QSettings
+        for settings in (QSettings("ROSDataTools", "ROSDataTools"),
+                         QSettings("ROSBagAnalyzer", "TrajectorySettings")):
+            for key in self.SETTING_KEYS:
+                settings.remove(key)
 
     def test_v4_workflow_controls(self):
         window = self.window_class()
         try:
-            self.assertEqual(window.windowTitle(), "ROS Data Tools 4.0")
+            self.assertEqual(window.windowTitle(), "ROS Data Tools 4.0-alpha")
+            self.assertFalse(window.windowIcon().isNull())
             self.assertEqual(window.topic_table.columnCount(), 6)
             self.assertEqual(window.tab_widget.count(), 7)
             self.assertFalse(window.btn_validate_tf.isEnabled())
@@ -383,6 +422,27 @@ class TestMainWindowUi(unittest.TestCase):
             self.assertTrue(window.chk_show_local_grid.isChecked())
             self.assertEqual(window.combo_reference_source.currentData(), "topic")
             self.assertTrue(window.chk_traj_expected.text().startswith("参考轨迹"))
+            self.assertEqual(window.dspin_reference_time_offset.value(), 0.0)
+            self.assertEqual(window.dspin_pose_reference_time_offset.value(), 0.0)
+            self.assertFalse(window.edit_pose_reference_xml.isEnabled())
+            self.assertTrue(window.chk_pose_show_reference_curve.isChecked())
+            self.assertEqual(window.reference_time_model.rowCount(), 0)
+            window.combo_reference_source.setCurrentIndex(
+                window.combo_reference_source.findData("xml"))
+            self.assertTrue(window.edit_pose_reference_xml.isEnabled())
+        finally:
+            window.close()
+
+    def test_time_changes_use_debounced_refresh(self):
+        from PyQt5.QtTest import QTest
+        window = self.window_class()
+        try:
+            window._gt_time_range = (0.0, 2.0)
+            window.spin_time_point.setRange(0.0, 2.0)
+            window.spin_time_point.setValue(1.0)
+            self.assertTrue(window._time_refresh_timer.isActive())
+            QTest.qWait(120)
+            self.assertFalse(window._time_refresh_timer.isActive())
         finally:
             window.close()
 
@@ -392,33 +452,130 @@ class TestMainWindowUi(unittest.TestCase):
         try:
             xml = Path(directory.name) / "reference.xml"
             xml.write_text(
-                '<trajectory><point x="1" y="2" z="0" qx="0" qy="0" qz="0" qw="1" />'
-                '<point x="3" y="4" z="0" qx="0" qy="0" qz="0" qw="1" /></trajectory>',
+                '<trajectory><point t="0" x="1" y="2" z="0" qx="0" qy="0" qz="0" qw="1" />'
+                '<point t="1" x="3" y="4" z="0" qx="0" qy="0" qz="0" qw="1" /></trajectory>',
                 encoding="utf-8")
             actual = PoseData(
-                timestamp=np.array([0.0, 1.0, 2.0]),
+                timestamp=np.array([100.0, 101.0, 102.0]),
                 x=np.array([0.0, 1.0, 2.0]), y=np.array([0.0, 1.0, 2.0]),
                 z=np.zeros(3), roll=np.zeros(3), pitch=np.zeros(3), yaw=np.zeros(3),
                 quaternion_w=np.ones(3), quaternion_x=np.zeros(3),
                 quaternion_y=np.zeros(3), quaternion_z=np.zeros(3))
             window.combo_local_traj_topic.addItem("/actual", "/actual")
+            window.parser = SimpleNamespace(topics_info={
+                "/bag/topic": SimpleNamespace(
+                    start_time=100.0, message_count=1),
+            })
             window.combo_reference_source.setCurrentIndex(
                 window.combo_reference_source.findData("xml"))
             window.reference_xml_path = str(xml)
             window.edit_reference_xml.setText(str(xml))
             window._load_reference_data()
             window.current_pose_data["/actual"] = actual
-            window.spin_time_point.setValue(1.0)
+            window.spin_time_point.setValue(101.0)
             window.coord_transformer = CoordinateTransformer(
                 flip_x=False, flip_y=False, offset_x=10.0, offset_y=-2.0)
             overlay = window._build_trajectory_overlay()
             self.assertEqual(len(overlay.expected_xy), 2)
             np.testing.assert_allclose(overlay.expected_xy,
                                        [[11.0, 0.0], [13.0, 2.0]])
+            np.testing.assert_allclose(overlay.expected_current_xy, [13.0, 2.0])
             self.assertEqual(len(overlay.actual_xy), 2)
+            self.assertEqual(window.reference_time_model.rowCount(), 2)
+            self.assertEqual(
+                window.reference_time_model.data(
+                    window.reference_time_model.index(1, 1)), "1.000000")
+
+            adjustment_index = window.reference_time_model.index(1, 2)
+            self.assertTrue(window.reference_time_model.setData(adjustment_index, -0.25))
+            self.assertFalse(window.reference_time_model.setData(adjustment_index, -2.0))
+            window.reference_time_model.setData(adjustment_index, 0.0)
+
+            window.dspin_reference_time_offset.setValue(-0.5)
+            overlay = window._build_trajectory_overlay()
+            self.assertEqual(len(overlay.expected_xy), 2)
+            np.testing.assert_allclose(overlay.expected_current_xy, [12.0, 1.0])
+            window.plot_2d()
+            labels_2d = window.plot_canvas.figure.axes[0].get_legend_handles_labels()[1]
+            self.assertIn("实际轨迹", labels_2d)
+            self.assertIn("参考轨迹", labels_2d)
+            self.assertIn("参考当前位置", labels_2d)
+            window.plot_position()
+            labels_position = window.plot_canvas.figure.axes[0].get_legend_handles_labels()[1]
+            self.assertIn("XML参考轨迹", labels_position)
+            self.assertIn("XML指定点", labels_position)
+            reference_line = next(
+                line for line in window.plot_canvas.figure.axes[0].lines
+                if line.get_label() == "XML参考轨迹")
+            np.testing.assert_allclose(reference_line.get_xdata(), [0.5, 1.5])
+            window.chk_pose_show_reference_curve.setChecked(False)
+            labels_hidden = window.plot_canvas.figure.axes[0].get_legend_handles_labels()[1]
+            self.assertNotIn("XML参考轨迹", labels_hidden)
+            window.chk_pose_show_reference_curve.setChecked(True)
+            window.plot_3d()
+            labels_3d = window.canvas_3d.figure.axes[0].get_legend_handles_labels()[1]
+            self.assertIn("实际轨迹", labels_3d)
+            self.assertIn("参考轨迹", labels_3d)
+            self.assertIn("参考当前位置", labels_3d)
+
+            window.dspin_reference_time_offset.setValue(10.0)
+            overlay = window._build_trajectory_overlay()
+            self.assertEqual(len(overlay.expected_xy), 2)
+            self.assertIsNone(overlay.expected_current_xy)
+            self.assertIn("超出范围", window.lbl_reference_time_status.text())
         finally:
             directory.cleanup()
             window.close()
+
+    def test_topic_reference_uses_absolute_timestamps_and_offset(self):
+        window = self.window_class()
+        try:
+            def pose(timestamp, x, y, z):
+                size = len(timestamp)
+                return PoseData(
+                    timestamp=np.asarray(timestamp, dtype=float),
+                    x=np.asarray(x, dtype=float), y=np.asarray(y, dtype=float),
+                    z=np.asarray(z, dtype=float), roll=np.zeros(size),
+                    pitch=np.zeros(size), yaw=np.zeros(size),
+                    quaternion_w=np.ones(size), quaternion_x=np.zeros(size),
+                    quaternion_y=np.zeros(size), quaternion_z=np.zeros(size))
+
+            window.combo_local_traj_topic.addItem("/actual", "/actual")
+            window.combo_reference_topic.addItem("/reference", "/reference")
+            window.combo_reference_source.setCurrentIndex(
+                window.combo_reference_source.findData("topic"))
+            window.combo_reference_topic.setCurrentIndex(
+                window.combo_reference_topic.findData("/reference"))
+            window.current_pose_data["/actual"] = pose(
+                [100, 101, 102], [0, 1, 2], [0, 0, 0], [0, 0, 0])
+            window.current_pose_data["/reference"] = pose(
+                [100, 102], [10, 14], [1, 3], [2, 4])
+            window.spin_time_point.setValue(101.0)
+            window.dspin_reference_time_offset.setValue(0.5)
+            window.coord_transformer = CoordinateTransformer(
+                flip_x=False, flip_y=False)
+            overlay = window._build_trajectory_overlay()
+            np.testing.assert_allclose(
+                window._reference_current_xyz, [13.0, 2.5, 3.5])
+            np.testing.assert_allclose(overlay.expected_current_xy, [13.0, 2.5])
+        finally:
+            window.close()
+
+    def test_reference_timing_settings_persist_across_windows(self):
+        first = self.window_class()
+        try:
+            first.dspin_reference_time_offset.setValue(-2.5)
+            first.chk_pose_show_reference_curve.setChecked(False)
+            first._save_traj_settings()
+        finally:
+            first.close()
+        second = self.window_class()
+        try:
+            self.assertEqual(second.dspin_reference_time_offset.value(), -2.5)
+            self.assertEqual(second.dspin_pose_reference_time_offset.value(), -2.5)
+            self.assertFalse(second.chk_pose_show_reference_curve.isChecked())
+        finally:
+            second.close()
 
 
 if __name__ == "__main__":

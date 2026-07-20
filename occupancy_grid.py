@@ -113,6 +113,7 @@ class TrajectoryOverlay:
         show_expected: 是否显示参考轨迹
         show_all: 全局轨迹显示总开关
         show_current_position: 是否显示无人机当前位置标记
+        expected_current_xy: 调整时间后的参考轨迹当前位置
         actual_color: 实际轨迹颜色
         expected_color: 参考轨迹颜色
         actual_linewidth: 实际轨迹线宽
@@ -132,6 +133,7 @@ class TrajectoryOverlay:
     expected_linewidth: float = 2.0
     arrow_interval: float = 5.0
     arrow_length: float = 6.0
+    expected_current_xy: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -852,6 +854,13 @@ class OccupancyGridMap:
                 for seg in vis_segments:
                     if len(seg) > 1:
                         self._draw_direction_arrows(ax, seg, overlay, extent)
+
+        if overlay.show_expected and overlay.expected_current_xy is not None:
+            point = np.asarray(overlay.expected_current_xy, dtype=float)
+            if point.size >= 2 and np.all(np.isfinite(point[:2])):
+                ax.scatter(point[0], point[1], marker='D', s=75,
+                           color=overlay.expected_color, edgecolors='black',
+                           linewidths=1.2, label='参考当前位置', zorder=24)
     
     def _extract_visible_segments(self, traj: np.ndarray,
                                   x_min: float, x_max: float,

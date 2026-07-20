@@ -1,6 +1,8 @@
-# ROS Data Tools 4.0
+# ROS Data Tools v4.0-alpha
 
 ROS Data Tools 是一个面向 ROS1 `.bag` 文件的数据解析、坐标转换、轨迹分析和点云建图桌面工具。v4.0 将 rosbag 消息改为按话题流式写入 CSV，解析器不再把整个 bag 保存在内存中，并新增基于 TF 的三维点云坐标转换。
+
+> `v4.0-alpha` 是首个公开预发布版本。建议保留原始 bag，并在正式任务中使用前核对 CSV、坐标转换和地图结果。
 
 ## 主要功能
 
@@ -19,6 +21,47 @@ ROS Data Tools 是一个面向 ROS1 `.bag` 文件的数据解析、坐标转换�
 - Windows、Ubuntu、macOS；官方 `rosbag` 后端通常在配置完整 ROS1 环境的 Ubuntu/WSL 中使用。
 - 建议为 CSV 缓存预留大于原始 bag 体积 2 到 5 倍的磁盘空间。PointCloud2 展开为逐点 CSV 后可能明显大于 bag。
 
+## 下载预编译版本
+
+从 [GitHub Releases](https://github.com/DragonOnGit/ROS_data_Tools/releases/tag/v4.0-alpha) 下载对应平台的附件：
+
+- Windows x86_64：`ROSDataTools-v4.0-alpha-windows-x86_64.zip`
+- Ubuntu x86_64：`ROSDataTools-v4.0-alpha-ubuntu-x86_64.tar.gz`
+- 文件校验：`SHA256SUMS.txt`
+
+Windows：解压 ZIP 后双击 `ROSDataTools.exe`。Alpha 版本尚未进行代码签名，若 SmartScreen 弹出提示，请先核对 SHA256，再选择“更多信息”并确认运行。
+
+Ubuntu：
+
+```bash
+tar -xzf ROSDataTools-v4.0-alpha-ubuntu-x86_64.tar.gz
+chmod +x ROSDataTools
+./ROSDataTools
+```
+
+若 Ubuntu 提示缺少桌面系统库，可安装 Qt/GL 常用运行库：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 libxcb-xinerama0
+```
+
+预编译包使用纯 Python `rosbags` 后端，不要求安装 ROS。需要官方 `rosbag` 后端时，请在已配置 ROS1 的 Ubuntu 环境中使用下方源码方式运行。
+
+校验下载文件：
+
+```powershell
+# Windows PowerShell
+Get-FileHash .\ROSDataTools-v4.0-alpha-windows-x86_64.zip -Algorithm SHA256
+```
+
+```bash
+# Ubuntu
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
+
+## 源码安装与运行
+
 安装依赖：
 
 ```bash
@@ -33,6 +76,22 @@ python main.py -f /path/to/data.bag
 ```
 
 程序优先使用 ROS 环境提供的 `rosbag`；未检测到时使用 `rosbags`。
+
+### 本地构建可执行文件
+
+构建脚本会安装 `requirements.txt` 和 `requirements-build.txt` 中的依赖，并使用 PyInstaller 生成单文件程序。必须在目标操作系统上执行对应脚本，Windows 构建不能直接生成 Ubuntu 可执行文件，反之亦然。
+
+```powershell
+# Windows PowerShell
+.\packaging\build_windows.ps1
+```
+
+```bash
+# Ubuntu
+bash packaging/build_ubuntu.sh
+```
+
+输出位于 `dist/`，同时会在项目根目录生成用于发布的压缩包。推送 `v4.0-alpha` 标签时，[发布工作流](.github/workflows/release.yml) 会在 GitHub 原生 Windows/Ubuntu runner 上运行完整测试、构建两个平台附件、生成 `SHA256SUMS.txt` 并创建 prerelease。
 
 ## 使用流程
 
@@ -63,17 +122,28 @@ python main.py -f /path/to/data.bag
 - “显示局部网格图”只控制局部地图的可视化。关闭后局部地图仍会生成并保留在缓存中，全局图隐藏局部范围框，双图退化为全局单图；重新开启即可立即恢复已有局部图。
 - “全局轨迹显示总开关”关闭时同时隐藏实际轨迹和参考轨迹。实际轨迹仍按时间滑块截断，参考轨迹始终完整显示。
 
+参考轨迹区域提供全局时间偏移，位姿处理页另外提供逐点时间微调表。参考轨迹线始终完整显示，时间参数控制红色菱形“参考当前位置”标记和位置曲线上的时间对齐：
+
+- 话题来源保留bag原始时间戳，使用 `t_ref = t_actual + offset` 查询参考位置。
+- XML来源使用每个point的 `t` 加bag起始时刻形成绝对时间；话题和XML的每点微调量直接加到该点时间上。
+- 全局正偏移表示在相同实际时刻选择更晚的参考位置；每点正微调表示该点发生得更晚。XYZ在相邻点间执行线性插值。
+- 查询时间超出参考轨迹范围时不外推，隐藏参考位置标记并在状态区提示有效时间范围。
+
+时间滑块、时间数值框和参考时间参数会实时刷新已有视图，不会重新生成占据网格。全局、局部、双网格图以及2D/3D轨迹分析均使用相同的实际/参考轨迹数据：实际轨迹为蓝色实线并按当前时间截断，参考轨迹为红色虚线并保持完整，参考当前位置为红色菱形。两条轨迹共同应用建图页的X/Y翻转、XY平移和Yaw旋转；3D视图的Z坐标保持不变。位置数据曲线可通过独立开关叠加参考X/Y/Z曲线和XML指定点，姿态时间曲线保持不变。
+
 参考轨迹来源可选“指定话题”或“XML文件”。话题模式列出可解析的位姿/Path话题，并优先选择 `/position_exp`、名称包含 `expected` 或 `reference` 的话题。XML模式使用如下格式：
 
 ```xml
 <?xml version="1.0"?>
 <trajectory>
-  <point x="0.0" y="0.0" z="1.0" qx="0.0" qy="0.0" qz="0.0" qw="1.0" />
-  <point x="1.0" y="0.0" z="1.0" qx="0.0" qy="0.0" qz="0.0" qw="1.0" />
+  <point t="0.0" x="0.0" y="0.0" z="1.0" qx="0.0" qy="0.0" qz="0.0" qw="1.0" />
+  <point t="1.0" x="1.0" y="0.0" z="1.0" qx="0.0" qy="0.0" qz="0.0" qw="1.0" />
 </trajectory>
 ```
 
-XML点按文件顺序显示，时间戳使用递增点序号；缺少属性、非有限数值、零长度四元数、错误根节点、无有效点或格式错误会使整个文件加载失败并清除旧参考轨迹。有效四元数会自动归一化。XML没有参考帧字段，因此继承当前实际轨迹话题的参考系；话题和XML参考轨迹均使用与实际轨迹相同的X/Y翻转、XY平移和Yaw旋转参数后再显示到点云坐标系。
+XML中的 `t` 是相对于bag起始时刻的秒数，必须有限、非负且按文件顺序严格递增。位姿处理页的逐点时间表允许编辑每个点的微调量；微调后时间仍必须保持非递减。缺少 `t` 或其他属性、非有限数值、零长度四元数、错误根节点、无有效点或格式错误会使整个文件加载失败并清除旧参考轨迹。有效四元数会自动归一化。XML没有参考帧字段，因此继承当前实际轨迹话题的参考系；话题和XML参考轨迹均使用与实际轨迹相同的X/Y翻转、XY平移和Yaw旋转参数后再显示到点云坐标系。
+
+“位姿数据处理”页可独立操作同一套参考来源：选择参考话题或XML、设置全局时间偏移、在表格中逐点编辑“微调(s)”，并重置选中点或全部微调。表格的“原始t”和“对齐t”均以bag起始时刻为零点；话题时间戳会自动转换为该相对时间。开启“在位姿数据曲线中显示参考轨迹”后，位置X/Y/Z曲线显示红色参考曲线，XML指定点显示为圆点，当前参考位置显示为菱形。
 
 八叉树实现和 Python API 仍保留，但 v4.0 建图界面暂时隐藏八叉树参数组和结果页。
 
@@ -194,7 +264,7 @@ python -m unittest discover -v
 
 ## 版本历史
 
-### v4.0.0 (2026-07-18)
+### v4.0-alpha (2026-07-20)
 
 - rosbag 单次流式解析并按话题写入可复用 CSV 缓存。
 - 移除全量消息内存字典，增加分块读取和磁盘建图路径。
@@ -204,6 +274,9 @@ python -m unittest discover -v
 - 局部地图支持轨迹话题/点云话题选择，以及轴翻转、XY平移和Yaw对齐参数。
 - 新增缓存工具栏、话题数据表、坐标转换工作页、后台进度与取消。
 - 建图页增加当前位置和局部网格显示开关；参考轨迹支持位姿话题或严格校验的 XML 文件，并与实际轨迹共用坐标对齐参数。
+- XML参考轨迹改为每点显式 `t`，增加话题/XML逐点时间微调、无外推线性插值、位置曲线开关和当前位置标记，并扩展到2D/3D轨迹分析视图。
+- 新增应用Logo，并应用到窗口、任务栏和关于对话框。
+- 新增 Windows/Ubuntu PyInstaller 单文件包、双平台自动构建、SHA256 校验和 GitHub Alpha 预发布流程。
 - 八叉树界面入口暂时隐藏，保留底层实现和测试以便后续恢复。
 - README、Python API 和版本历史同步至 v4。
 
